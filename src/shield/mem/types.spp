@@ -1,0 +1,18 @@
+use std::clone::Clone
+use std::num::bases::Zero
+
+use shield::mem::alloc::SecureAlloc
+
+!package type SecureArr[T, cmp n: USize] = Arr[T, n]
+!package type SecureStr = Str[SecureAlloc]
+!package type SecureVec[T] = Vec[T, SecureAlloc]
+
+sup [T: Clone and Zero] SecureVec[T] {
+  !public
+  fun wipe(&mut self) -> Void {
+    let len = self.len()
+    self.truncate(0_uz)
+    self.resize(len, T::zero())
+    self.truncate(0_uz)
+  }
+}
