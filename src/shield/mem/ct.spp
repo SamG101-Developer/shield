@@ -1,0 +1,13 @@
+!public
+fun constant_eq(a: &View[U8], b: &View[U8]) -> Bool {
+  # Constant-time equality function for two groups of bytes. Unequal lengths
+  # return false early. Uses the openssl constant-time comparison function.
+  # @let a: View over first group of bytes.
+  # @let b: View over second group of bytes.
+  # @ret: Whether the two groups of bytes are equal.
+
+  case a.len() != b.len() { ret false }
+  let (c_view_a, c_size_a) = std::cffi::view_ptr_ref(a)
+  let (c_view_b, c_size_b) = std::cffi::view_ptr_ref(b)
+  ret crypto::crypto_memcmp(c_view_a, c_view_b, c_size_a) == 0
+}
