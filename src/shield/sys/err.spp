@@ -1,0 +1,161 @@
+use std::cffi::CInt
+use std::cffi::CRefBytePtr
+use std::cffi::CSizeT
+use std::cffi::CVoidPtr
+use std::ops::drop::Drop
+
+!package
+cls OsslErrEntry {
+  # One error popped off openssl's thread-local error queue. `lib` and `reason`
+  # are decoded from `code` the way the `ERR_GET_LIB` / `ERR_GET_REASON` inline
+  # functions in err.h do
+  # @let code: The error code raised internally inside openssl.
+  # @let lib: Lib part decoded from the error code.
+  # @let reason: Error reason decoded from the error code.
+  # @let lib_name: Decoded lib name from the lib.
+  # @let reason_name: Decoded reason name from the reason.
+
+  !package code: U64
+  !package lib: S32
+  !package reason: S32
+  !package lib_name: Str
+  !package reason_name: Str
+}
+
+sup OsslErrEntry {
+  !package
+  fun from_code(code: U64) -> OsslErrEntry {
+    # Construct an `OsslErrEntry` from the openssl code, extracting the lib,
+    # reason and string versions.
+    # @let code: The code received from openssl.
+    # @ret: The constructed "entry" with all fields set.
+
+    ret OsslErrEntry(
+      code=code,
+      lib=err_get_lib(code),
+      reason=err_get_reason(code),
+      lib_name=c_str_or_empty(crypto::err_lib_error_string(code)),
+      reason_name=c_str_or_empty(crypto::err_reason_error_string(code)))
+  }
+}
+
+!package
+cls OsslErr {
+  # Every error openssl queued for the failed call, oldest first. Empty when a
+  # call failed without queueing anything, which some openssl paths do.
+  # @let entries: Each entry from openssl.
+
+  !package entries: Vec[OsslErrEntry]
+}
+
+sup OsslErr {
+  !package
+  fun drain() -> OsslErr {
+    # Pop the whole queue, so the next failure on this thread starts clean and
+    # cannot be blamed on errors left over from this one.
+    # @ret: The `OsslErr` wrapping the entries pulled out of openssl.
+
+    # Create an empty entries list and loop through the error code list from
+    # openssl, cosntructing entries and saving them.
+    let mut entries = Vec[OsslErrEntry]::new()
+    loop true {
+      let code = crypto::err_get_error()
+      case code == 0_u64 { exit }
+      entries.append(OsslErrEntry::from_code(code))
+    }
+    ret OsslErr(entries=entries)
+  }
+
+  !package
+  fun discard() -> Void {
+    # For results that are not errors to the caller (a signature that does not
+    # verify): openssl may still have queued something, so clear it.
+
+    # Use the openssl error clear ffi hook.
+    crypto::err_clear_error()
+  }
+}
+
+!private
+fun err_get_lib(code: U64) -> S32 {
+  # Extract the lib from the code using magic number bit manipulation.
+  # @let code: The error code from openssl.
+  # @ret: The extracted lib.
+
+  # ERR_SYSTEM_FLAG is bit 31: errno-style errors all belong to ERR_LIB_SYS.
+  ret case (code & 0x80000000_u64) != 0_u64 { 2_s32 } else { S32::from((code >> 23_u32) & 0xff_u64) }
+}
+
+!private
+fun err_get_reason(code: U64) -> S32 {
+  # Extract the reason from the code using magic number bit manipulation.
+  # @let code: The error code from openssl.
+  # @ret: The extracted reason.
+
+  # Extract correct bits.
+  ret case (code & 0x80000000_u64) != 0_u64 { S32::from(code & 0x7fffffff_u64) } else { S32::from(code & 0x7fffff_u64) }
+}
+
+!private
+fun c_str_or_empty(raw: CVoidPtr) -> Str {
+  # Convert a C `void*` into a Str safely, creating it using the standard C
+  # conversions and providing an empty string on failure.
+  # @let raw: The raw `void*` string from C.
+  # @ret: An owned s++ string.
+
+  # Build a `CRefBytePtr` and map it into a s++ `Str`, returning an empty string
+  # on failure.
+  ret std::cffi::returned_ptr_ref(raw)
+    .map(|c: CRefBytePtr| Str::from_c_str(&c).unwrap_or(Str::new()))
+    .unwrap_or(Str::new())
+}
+
+!package
+fun check_ptr(raw: CVoidPtr) -> Res[CVoidPtr, OsslErr] {
+  # Mostly for allocation functions, where null means failure: every *_new,
+  # *_fetch, *_dup, get1_*.
+  # @let raw: the raw pointer from openssl in C.
+  # @ret: If the pointer is not nullptr in C (not a None in S++).
+
+  ret std::cffi::returned_ptr_ref(raw)
+    .map(|c: CRefBytePtr caps raw| raw)
+    .pass_or_else(|| OsslErr::drain())
+}
+
+!package
+fun check_one(rc: CInt) -> Res[Void, OsslErr] {
+  # For ost init/update/final calls, 1 is success and anything else is failure.
+  # @let rc: The return code from the openssl function in C.
+  # @ret: Either the openssl error (rc != 1), or empty pass.
+
+  ret case rc == 1_s32 { Pass[Void]() } else { Fail(err=OsslErr::drain()) }
+}
+
+!package
+fun check_positive(rc: CInt) -> Res[Void, OsslErr] {
+  # >0 is success; 0 and <0 are failure (-2 is "not supported by this key
+  # type"): the EVP_PKEY_* operation calls.
+  # @let rc: The return code from the openssl function in C.
+  # @ret: Either the openssl error (rc <= 0), or empty pass.
+
+  ret case rc > 0_s32 { Pass[Void]() } else { Fail(err=OsslErr::drain()) }
+}
+
+!package
+fun check_size(n: CSizeT) -> Res[USize, OsslErr] {
+  # A size where 0 means failure: EVP_MAC_CTX_get_mac_size and friends.
+  # @let n: The incoming size from an openssl function in C.
+  # @ret: Either the openssl error (rc == 0), or empty pass.
+
+  ret case n == 0_uz { Fail(err=OsslErr::drain()) } else { Pass(val=n) }
+}
+
+!package
+fun check_int_size(n: CInt) -> Res[USize, OsslErr] {
+  # The same as `check_size`, but with 32-bit integers, not platform-wide size_t
+  # integers: EVP_MD_CTX_get_size_ex.
+  # @let n: The incoming size from an openssl function in C (int32).
+  # @ret: Either the openssl error (rc == 0), or empty pass.
+
+  ret case n <= 0_s32 { Fail(err=OsslErr::drain()) } else { Pass(val=USize::from(n)) }
+}
