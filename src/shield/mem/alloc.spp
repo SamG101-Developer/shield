@@ -1,0 +1,100 @@
+use std::allocator::Alloc
+use std::allocator::AllocAlignmentErr
+use std::allocator::AllocErr
+use std::allocator::AllocOtherErr
+use std::allocator::Layout
+use std::clone::Clone
+use std::mem::pointer::NonNull
+
+!public
+!zero_type
+cls SecureAlloc { }
+
+sup SecureAlloc {
+  !public
+  fun init(heap_size: USize, min_block: USize) -> Res[Void, AllocOtherErr] {
+    # Single-use boot function to initialise the secure heap inside openssl.
+    # Handle error codes from openssl.
+    # @let heap_size: The heap size for the secure heap to fill.
+    # @let min_block: The minimum size that the secure heap can be.
+    # @ret: Nothing for a pass, otherwise an allocation error.
+
+    # Call the openssl secure heap initialiser ffi hook. Manage the error code
+    # returned, if not 0. Todo: Prevent double initialisation?
+    let rc = crypto::crypto_secure_malloc_init(heap_size, min_block)
+    case rc == 1 { ret Pass[Void]() }
+    case rc == 2 { let rc = crypto::crypto_secure_malloc_done() }
+    ret Fail(err=AllocOtherErr)
+  }
+
+  !public
+  fun done() -> Bool {
+    # Single-use teardown function to cleanup the secure heap once the program
+    # finished.
+    # @ret: Whether the teardown succeeded or not.
+
+    # Call the openssl secure heap teardown ffi hook, comparing the result to
+    # success flag.
+    ret crypto::crypto_secure_malloc_done() == 1
+  }
+
+  !private
+  fun check(layout: &Layout) -> Res[Void, AllocErr] {
+    # Check whether the layout is compatible for the secure allocator. The
+    # secure heap must be initialised, and the alignment of the layout must be
+    # greater than 16.
+    # @let layout: The target layout being prepped for allocation.
+    # @ret: Nothing for a pass, otherwise an allocation error.
+
+    # Check if the secure heap is ready. If not, allocation error. Then run the
+    # alignment check.
+    case crypto::crypto_secure_malloc_initialized() == 0 { ret Fail(err=AllocOtherErr) }
+    case layout.align > 16_uz { ret Fail(err=AllocAlignmentErr) }
+    ret Pass[Void]()
+  }
+}
+
+sup SecureAlloc ext Alloc {
+  fun alloc_bytes(&self, layout: Layout) -> Res[NonNull[U8], AllocErr] {
+    # Hook into openssl's secure allocator, using the "malloc" equivalent, to
+    # create non-zeroed memory.
+    # @let layout: The size and alignment of the target layout.
+    # @ret: The allocated bytes or an allocation error.
+
+    SecureAlloc::check(&layout)?
+    let c_file_name = std::cffi::view_ptr_ref(&[0_u8]).0
+    let c_raw_ptr = crypto::crypto_secure_malloc(layout.size, c_file_name, 0)
+    let ptr = std::cffi::returned_ptr_alloc(c_raw_ptr).pass_or(AllocOtherErr)?
+    ret Pass(val=ptr)
+  }
+
+  fun alloc_bytes_zeroed(&self, layout: Layout) -> Res[NonNull[U8], AllocErr] {
+    # Hook into openssl's secure allocator, using the "zalloc" equivalent, to
+    # create zeroed memory.
+    # @let layout: The size and alignment of the target layout.
+    # @ret: The allocated bytes or an allocation error.
+
+    SecureAlloc::check(&layout)?
+    let c_file_name = std::cffi::view_ptr_ref(&[0_u8]).0
+    let c_raw_ptr = crypto::crypto_secure_zalloc(layout.size, c_file_name, 0)
+    let ptr = std::cffi::returned_ptr_alloc(c_raw_ptr).pass_or(AllocOtherErr)?
+    ret Pass(val=ptr)
+  }
+
+  fun free_bytes(&self, ptr: NonNull[U8], layout: Layout) -> Void {
+    # Hook into openssl's secure allocator, using the "free" equivalent, which
+    # clears the bytes in the secure heap before freeing the memory.
+    # @let ptr: The pointer to free from.
+    # @let layout: The size and alignment of the target layout.
+
+    let c_file_name = std::cffi::view_ptr_ref(&[0_u8]).0
+    let c_raw_ptr = ptr.as_c_mut()
+    crypto::crypto_secure_clear_free(c_raw_ptr, layout.size, c_file_name, 0)
+  }
+}
+
+sup SecureAlloc ext Clone {
+  fun clone(&self) -> Self {
+    ret SecureAlloc
+  }
+}
