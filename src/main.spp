@@ -1,0 +1,31 @@
+# cd openssl
+# ./Configure --prefix=/usr/local/ssl --openssldir=/usr/local/ssl enable-fips -D_FORTIFY_SOURCE=3 -Wl,-z,relro,-z,now
+# make -j8
+# sudo make install
+# cp libcrypto.so.4 ../shield/ffi/crypto/x86_64-linux-gnu/
+# cp libssl.so.4 ../shield/ffi/ssl/x86_64-linux-gnu/
+
+use shield::mem::alloc::SecureAlloc
+use shield::cipher::alg::Aes256Ocb
+use shield::cipher::key::SymKey
+use shield::cipher::aead::Aead
+use shield::core::context::LibCtx
+
+fun main() -> Void {
+  SecureAlloc::init(2_uz ** 12_u32, 2_uz ** 5_u32)
+    .expect("Failed to initialize secure heap")
+  std::console::println("Booting...")
+
+  let ctx = LibCtx::new_default().expect("context")
+  let key = SymKey[Aes256Ocb]::generate(&ctx).expect("key")
+  let mut env = Aead[Aes256Ocb]::new(&ctx, key).expect("aead")
+
+  let ct = env.seal(b"hello world aad", b"hello world").unwrap()
+  let pt = env.open(b"hello world aad", &ct).unwrap()
+
+  let pt_str = Str::from_utf8(&pt).unwrap()
+  std::console::println("Plaintext: {}", pt_str)
+
+  let success = SecureAlloc::done()
+  std::process::exit_checked(case success { 0 } else { 1 })
+}

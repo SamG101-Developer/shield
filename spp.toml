@@ -1,0 +1,7 @@
+[project]
+name = "shield"
+version = "0.1.0"
+build = "exe"
+
+[vcs]
+std = { git = "https://github.com/SamG101-Developer/SPP-STL", branch = "feat/cmp-generics" }
