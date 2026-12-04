@@ -1,0 +1,100 @@
+use shield::sys::err::check_one
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sys::err::OsslErr
+use shield::sys::handles::Handle
+use shield::sys::handles::ParamBldKind
+use shield::sys::handles::ParamsKind
+
+use std::cffi::CRefBytePtr
+use std::ops::drop::Drop
+
+!package
+cls ParamBuilder {
+  # Builds an OSSL_PARAM array. OpenSSL treats keys and values differently:
+  # - a key is kept as a pointer, both in the builder and in the array that
+  #   build returns, so it must outlive the params; every key is therefore a
+  #   string literal (static), carrying its own "\0", and is never copied;
+  # - a value is copied into the array when build runs, so it only has to live
+  #   until then; values are copied into "store" (secure memory, as they can be
+  #   key material), which build releases.
+  # @let bld: The OpenSSL builder.
+  # @let store: The copies of the pushed values, kept until build.
+
+  !private bld: Handle[ParamBldKind]
+  !private store: Vec[SecureVec[U8]] # Todo: Does this need to be secure?
+}
+
+sup ParamBuilder {
+  !package
+  fun new() -> Res[Self, OsslErr] {
+    # Create a new param builder using the system layer "param bld" handle, and
+    # a secure vector internally. Can propagate errors from handle failure.
+    # @ret: Either a `ParamBuilder` or an `OsslErr`.
+
+    # Use the system param bld handle and a secure vector.
+    let bld = Handle[ParamBldKind]::new()?
+    let store = Vec[SecureVec[U8]]::new()
+    ret Pass(val=Self(bld, store))
+  }
+
+  !private
+  fun stash(&mut self, bytes: &View[U8]) -> CRefBytePtr {
+    let mut copy = SecureVec[U8]::new_with_capacity_in(bytes.len() + 1_uz, SecureAlloc)
+    copy.append_from_view(bytes)
+    copy.append(0_u8)
+
+    let (c_ptr, _) = std::cffi::view_ptr_ref(&copy)
+    self.store.append(copy)
+    ret c_ptr
+  }
+
+  !package
+  fun push_utf8(&mut self, key: &StrView, val: &View[U8]) -> Res[Void, OsslErr] {
+    let c_key = key_ptr(key)
+    let c_val = self.stash(&val)
+    ret check_one(crypto::ossl_param_bld_push_utf8_string(self.bld.raw(), c_key, c_val, val.len()))
+  }
+
+  !package
+  fun push_octets(&mut self, key: &StrView, val: &View[U8]) -> Res[Void, OsslErr] {
+    let c_key = key_ptr(key)
+    let c_val = self.stash(&val)
+    ret check_one(crypto::ossl_param_bld_push_octet_string(self.bld.raw(), c_key, c_val, val.len()))
+  }
+
+  !package
+  fun push_size(&mut self, key: &StrView, val: USize) -> Res[Void, OsslErr] {
+    let c_key = key_ptr(key)
+    ret check_one(crypto::ossl_param_bld_push_size_t(self.bld.raw(), c_key, val))
+  }
+
+  !package
+  fun push_u32(&mut self, key: &StrView, val: U32) -> Res[Void, OsslErr] {
+    let c_key = key_ptr(key)
+    ret check_one(crypto::ossl_param_bld_push_uint32(self.bld.raw(), c_key, val))
+  }
+
+  !package
+  fun push_s32(&mut self, key: &StrView, val: U32) -> Res[Void, OsslErr] {
+    let c_key = key_ptr(key)
+    ret check_one(crypto::ossl_param_bld_push_uint32(self.bld.raw(), c_key, val))
+  }
+
+  !package
+  fun build(self) -> Res[Handle[ParamsKind], OsslErr] {
+    let Self(bld, ..) = self
+    ret Handle[ParamsKind]::adopt(crypto::ossl_param_bld_to_param(bld.raw()))
+  }
+}
+
+!private
+fun key_ptr(key: &StrView) -> CRefBytePtr {
+  # The pointer to pass for a param key. OpenSSL keeps it rather than copying
+  # the key (OSSL_PARAM_BLD stores it, and the built array points at it), so it
+  # must be a string literal, carrying its own "\0". The "\0" is checked; that
+  # the text is static is not, so this stays private to the builder.
+  std::abort::abort_if(key.ends_with("\0").not)
+  let (c_key, _) = std::cffi::view_ptr_ref(key.view_ref())
+  ret c_key
+}
