@@ -1,0 +1,77 @@
+use shield::cipher::aead::Aead
+use shield::cipher::alg::AeadAlg
+use shield::cipher::key::SymKey
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::mem::types::SecureVec
+
+!package
+fun aead_kat[A: AeadAlg](key_hex: &StrView, nonce_hex: &StrView, aad_hex: &StrView, pt_hex: &StrView, ct_hex: &StrView, tag_hex: &StrView) -> Void {
+  # Known-answer test for an AEAD through the public Aead: seal "pt" with "aad"
+  # under the vector's nonce to nonce || ct || tag, open that back to "pt", and
+  # check that a wrong tag is rejected. Every argument is hex text.
+  # @let key_hex: The key, exactly A::key_len bytes.
+  # @let nonce_hex: The nonce, exactly A::nonce_len bytes.
+  # @let aad_hex: The additional authenticated data; may be empty.
+  # @let pt_hex: The plaintext; may be empty.
+  # @let ct_hex: The expected ciphertext, without the tag.
+  # @let tag_hex: The expected tag, exactly A::tag_len bytes.
+
+  let key = hex(&key_hex)
+  let nonce = hex(&nonce_hex)
+  let aad = hex(&aad_hex)
+  let pt = hex(&pt_hex)
+  let ct = hex(&ct_hex)
+  let tag = hex(&tag_hex)
+
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let mut aead = new_aead[A](&libctx, &key)
+
+  let want = concat(&nonce, &ct, &tag)
+  let sealed = aead.seal_with_nonce(&nonce, &aad, &pt).expect("seal")
+  std::debug::assert(constant_eq(&sealed, &want))
+
+  let opened = aead.open(&aad, &want).expect("open")
+  std::debug::assert(constant_eq(&opened, &pt))
+
+  # An all-zero tag of the right length: wrong for every vector used here, as
+  # none of their tags is all zeros.
+  let zero_tag = zeroed(tag.len())
+  let bad = concat(&nonce, &ct, &zero_tag)
+  let rejected = aead.open(&aad, &bad)
+  std::debug::assert(rejected.is_fail())
+
+  # Release all secure memory before checking the secure heap is empty.
+  drop(aead)
+  drop(opened)
+  drop(rejected)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!package
+fun new_aead[A: AeadAlg](libctx: &LibCtx, key: &View[U8]) -> Aead[A] {
+  # An Aead over a copy of "key" in secure memory; the secure heap must be up.
+  let mut bytes = SecureVec[U8]::new_with_capacity_in(key.len(), SecureAlloc)
+  bytes.append_from_view(&key)
+  let sym = SymKey[A]::from_secure(bytes).expect("key length")
+  ret Aead[A]::new(&libctx, sym).expect("aead")
+}
+
+!package
+fun concat(nonce: &View[U8], ct: &View[U8], tag: &View[U8]) -> Vec[U8] {
+  # nonce || ct || tag, the layout Aead::seal returns and Aead::open takes.
+  let mut out = Vec[U8]::new_with_capacity(nonce.len() + ct.len() + tag.len())
+  out.append_from_view(&nonce)
+  out.append_from_view(&ct)
+  out.append_from_view(&tag)
+  ret out
+}
+
+!package
+fun zeroed(len: USize) -> Vec[U8] {
+  # A vector of "len" zero bytes.
+  ret Vec[U8]::new_filled(len, 0_u8)
+}

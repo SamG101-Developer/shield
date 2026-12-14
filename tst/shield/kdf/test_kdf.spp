@@ -1,0 +1,140 @@
+use shield::cipher::alg::Aes256Gcm
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::digest::alg::Sha256
+use shield::digest::alg::Sha512
+use shield::kdf::argon2::Argon2id
+use shield::kdf::argon2::Argon2Params
+use shield::kdf::hkdf::Hkdf
+use shield::kdf::pbkdf2::Pbkdf2
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+
+!test
+fun test_hkdf_sha256_rfc5869_case_1() -> Void {
+  # RFC 5869 A.1, through derive and through extract then expand.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let ikm = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+  let salt = hex("000102030405060708090a0b0c")
+  let info = hex("f0f1f2f3f4f5f6f7f8f9")
+  let prk_want = hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
+  let okm_want = hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+
+  let okm = Hkdf[Sha256]::derive(&libctx, &ikm, &salt, &info, 42_uz).expect("derive")
+  std::debug::assert(constant_eq(&okm, &okm_want))
+  let prk = Hkdf[Sha256]::extract(&libctx, &ikm, &salt).expect("extract")
+  std::debug::assert(constant_eq(&prk, &prk_want))
+  let okm2 = Hkdf[Sha256]::expand(&libctx, &prk, &info, 42_uz).expect("expand")
+  std::debug::assert(constant_eq(&okm2, &okm_want))
+
+  # A key straight from HKDF has the algorithm's length.
+  let key = Hkdf[Sha256]::derive_key[Aes256Gcm](&libctx, &ikm, &salt, &info).expect("derive_key")
+  drop(okm)
+  drop(prk)
+  drop(okm2)
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_hkdf_rejects_bad_lengths() -> Void {
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let ikm = Vec[U8]::new_filled(32_uz, 1_u8)
+  let empty = Vec[U8]::new()
+  std::debug::assert(Hkdf[Sha256]::max_out_len() == 8160_uz)
+  std::debug::assert(Hkdf[Sha256]::derive(&libctx, &ikm, &empty, &empty, 0_uz).is_fail())
+  std::debug::assert(Hkdf[Sha256]::derive(&libctx, &ikm, &empty, &empty, 8161_uz).is_fail())
+  std::debug::assert(Hkdf[Sha256]::derive(&libctx, &ikm, &empty, &empty, 8160_uz).is_pass())
+  let short_prk = Vec[U8]::new_filled(31_uz, 1_u8)
+  std::debug::assert(Hkdf[Sha256]::expand(&libctx, &short_prk, &empty, 32_uz).is_fail())
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_pbkdf2_sha256_rfc7914() -> Void {
+  # RFC 7914 11, PBKDF2-HMAC-SHA256 with P = "passwd", S = "salt", c = 1. Its
+  # salt and count are far below shield's minimums, so it goes through run.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let want = hex("55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
+  let got = Pbkdf2[Sha256]::run(&libctx, &hex("706173737764"), &hex("73616c74"), 1_u32, 64_uz).expect("run")
+  std::debug::assert(constant_eq(&got, &want))
+  drop(got)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_pbkdf2_enforces_minimums() -> Void {
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let password = hex("70617373776f7264")
+  let salt = Vec[U8]::new_filled(16_uz, 7_u8)
+  let short_salt = Vec[U8]::new_filled(15_uz, 7_u8)
+  std::debug::assert(Pbkdf2[Sha256]::derive(&libctx, &password, &salt, 599999_u32, 32_uz).is_fail())
+  std::debug::assert(Pbkdf2[Sha512]::derive(&libctx, &password, &salt, 209999_u32, 32_uz).is_fail())
+  std::debug::assert(Pbkdf2[Sha512]::derive(&libctx, &password, &short_salt, 210000_u32, 32_uz).is_fail())
+  std::debug::assert(Pbkdf2[Sha512]::derive(&libctx, &password, &salt, 210000_u32, 15_uz).is_fail())
+  let ok = Pbkdf2[Sha512]::derive(&libctx, &password, &salt, 210000_u32, 32_uz).expect("derive")
+  std::debug::assert(ok.len() == 32_uz)
+  drop(ok)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_argon2id_rfc9106() -> Void {
+  # RFC 9106 5.3: Argon2id, m = 32 KiB, t = 3, p = 4, with a secret and
+  # associated data. Its memory cost is far below shield's minimum, so it uses
+  # unchecked params and run.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let password = Vec[U8]::new_filled(32_uz, 0x01_u8)
+  let salt = Vec[U8]::new_filled(16_uz, 0x02_u8)
+  let secret = Vec[U8]::new_filled(8_uz, 0x03_u8)
+  let ad = Vec[U8]::new_filled(12_uz, 0x04_u8)
+  let params = Argon2Params(memory_kib=32_u32, iterations=3_u32, lanes=4_u32)
+  let want = hex("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+  let got = Argon2id::run(&libctx, &password, &salt, &secret, &ad, &params, 32_uz).expect("run")
+  std::debug::assert(constant_eq(&got, &want))
+  drop(got)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_argon2id_profiles_and_minimums() -> Void {
+  # custom refuses costs below the minimum. Argon2id's memory comes from the
+  # secure heap (OpenSSL allocates it with OPENSSL_secure_calloc), and the heap
+  # is capped by the memory lock limit, 64 MiB here, so the run uses OWASP's
+  # minimum (19 MiB, 2 passes: a 32 MiB buddy block) in a 64 MiB heap. The RFC
+  # 9106 profiles (64 MiB and 2 GiB) need 128 MiB and 4 GiB heaps, so they are
+  # only constructed here.
+  std::debug::assert(Argon2Params::custom(19455_u32, 2_u32, 1_u32).is_fail())
+  std::debug::assert(Argon2Params::custom(19456_u32, 1_u32, 1_u32).is_fail())
+  std::debug::assert(Argon2Params::custom(47104_u32, 1_u32, 1_u32).is_pass())
+  std::debug::assert(Argon2Params::custom(65536_u32, 3_u32, 0_u32).is_fail())
+  let first = Argon2Params::rfc9106_first()
+  let second = Argon2Params::rfc9106_second()
+
+  SecureAlloc::init(2_uz ** 26_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let password = hex("70617373776f7264")
+  let salt = Vec[U8]::new_filled(16_uz, 9_u8)
+  let short_salt = Vec[U8]::new_filled(15_uz, 9_u8)
+  let params = Argon2Params::custom(19456_u32, 2_u32, 1_u32).expect("owasp minimum")
+  std::debug::assert(Argon2id::derive(&libctx, &password, &short_salt, &params, 32_uz).is_fail())
+  let a = Argon2id::derive(&libctx, &password, &salt, &params, 32_uz).expect("derive")
+  let b = Argon2id::derive(&libctx, &password, &salt, &params, 32_uz).expect("derive")
+  std::debug::assert(constant_eq(&a, &b))
+  let key = Argon2id::derive_key[Aes256Gcm](&libctx, &password, &salt, &params).expect("derive_key")
+  drop(a)
+  drop(b)
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

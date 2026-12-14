@@ -1,0 +1,111 @@
+use shield::cipher::aead::Aead
+use shield::cipher::alg::Aes256Gcm
+use shield::cipher::alg::ChaCha20Poly1305
+use shield::cipher::key::SymKey
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::digest::alg::Blake2b512
+use shield::digest::alg::Sha256
+use shield::digest::alg::Sha3_256
+use shield::digest::digest::Digest
+use shield::kdf::argon2::Argon2id
+use shield::kdf::argon2::Argon2Params
+use shield::kdf::hkdf::Hkdf
+use shield::kdf::pbkdf2::Pbkdf2
+use shield::mac::alg::Blake2bMac
+use shield::mac::alg::Hmac
+use shield::mac::key::MacKey
+use shield::mac::mac::Mac
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+
+!private
+fun fips() -> LibCtx {
+  # shield's own FIPS context, from the project's etc folder.
+  ret LibCtx::new_fips("etc/fips.cnf\0", "etc/ossl-modules\0").expect("fips context")
+}
+
+!test
+fun test_fips_context_loads() -> Void {
+  let libctx = fips()
+  std::debug::assert(libctx.is_fips())
+}
+
+!test
+fun test_fips_context_needs_its_module() -> Void {
+  # A missing config, or a folder without fips.so, fails cleanly.
+  std::debug::assert(LibCtx::new_fips("etc/missing.cnf\0", "etc/ossl-modules\0").is_fail())
+  std::debug::assert(LibCtx::new_fips("etc/fips.cnf\0", "etc\0").is_fail())
+}
+
+!test
+fun test_fips_digests() -> Void {
+  # SHA-2 and SHA-3 are approved and give the usual answers; BLAKE2b is not.
+  let libctx = fips()
+  let abc = hex("616263")
+  let sha256 = Digest[Sha256]::hash(&libctx, &abc).expect("sha256")
+  std::debug::assert(constant_eq(&sha256, &hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
+  let sha3 = Digest[Sha3_256]::hash(&libctx, &abc).expect("sha3-256")
+  std::debug::assert(constant_eq(&sha3, &hex("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")))
+  std::debug::assert(Digest[Blake2b512]::hash(&libctx, &abc).is_fail())
+}
+
+!test
+fun test_fips_aead() -> Void {
+  # AES-GCM is approved, with a key from the FIPS DRBG; ChaCha20-Poly1305 is not.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = fips()
+  let gcm_key = SymKey[Aes256Gcm]::generate(&libctx).expect("gcm key")
+  let mut gcm = Aead[Aes256Gcm]::new(&libctx, gcm_key).expect("gcm")
+  let aad = hex("")
+  let pt = hex("68656c6c6f")
+  let sealed = gcm.seal(&aad, &pt).expect("seal")
+  let opened = gcm.open(&aad, &sealed).expect("open")
+  std::debug::assert(constant_eq(&opened, &pt))
+
+  let chacha_key = SymKey[ChaCha20Poly1305]::generate(&libctx).expect("chacha key")
+  std::debug::assert(Aead[ChaCha20Poly1305]::new(&libctx, chacha_key).is_fail())
+
+  drop(gcm)
+  drop(opened)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_fips_macs() -> Void {
+  # HMAC is approved; keyed BLAKE2b is not.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = fips()
+  let msg = hex("616263")
+  let hmac_key = MacKey[Hmac[Sha256]]::generate(&libctx).expect("hmac key")
+  let tag = Mac[Hmac[Sha256]]::compute(&libctx, &hmac_key, &msg).expect("hmac")
+  std::debug::assert(Mac[Hmac[Sha256]]::check(&libctx, &hmac_key, &msg, &tag).is_pass())
+  let b2_key = MacKey[Blake2bMac]::generate(&libctx).expect("blake2b key")
+  std::debug::assert(Mac[Blake2bMac]::compute(&libctx, &b2_key, &msg).is_fail())
+  drop(hmac_key)
+  drop(b2_key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_fips_kdfs() -> Void {
+  # HKDF and PBKDF2 are approved; Argon2id is not, so PBKDF2 is what a FIPS
+  # context uses for passwords.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = fips()
+  let ikm = Vec[U8]::new_filled(32_uz, 1_u8)
+  let salt = Vec[U8]::new_filled(16_uz, 2_u8)
+  let info = hex("")
+  let okm = Hkdf[Sha256]::derive(&libctx, &ikm, &salt, &info, 32_uz).expect("hkdf")
+  let password = hex("70617373776f7264")
+  let dk = Pbkdf2[Sha256]::derive(&libctx, &password, &salt, 600000_u32, 32_uz).expect("pbkdf2")
+  let params = Argon2Params(memory_kib=32_u32, iterations=3_u32, lanes=4_u32)
+  let empty = hex("")
+  std::debug::assert(Argon2id::run(&libctx, &password, &salt, &empty, &empty, &params, 32_uz).is_fail())
+  drop(okm)
+  drop(dk)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

@@ -1,0 +1,117 @@
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::sign::alg::SignAlg
+use shield::sign::key::SigningKey
+use shield::sign::key::VerifyingKey
+use shield::sign::sign::Signer
+use shield::sys::err::OsslErr
+use shield::sys::handles::Handle
+use shield::sys::handles::PKeyCtxKind
+use shield::sys::handles::PKeyKind
+use shield::sys::handles::SignatureKind
+use shield::sys::params::ParamBuilder
+
+!package
+fun signing_from_sk[A: SignAlg](libctx: &LibCtx, sk: &View[U8]) -> Res[SigningKey[A], OsslErr] {
+  # A signing key from its expanded encoding sk, as the vectors give it. The
+  # library only loads keys from their seed, so this is test only.
+  let (c_name, _) = std::cffi::view_ptr_ref(A::name.view_ref())
+  let (c_prop, _) = std::cffi::view_ptr_ref(libctx.get_props().view_ref())
+  let (c_sk, sk_len) = std::cffi::view_ptr_ref(sk)
+  let pkey = Handle[PKeyKind]::adopt(crypto::evp_pkey_new_raw_private_key_ex(libctx.get_handle().raw(), c_name, c_prop, c_sk, sk_len))?
+  ret Pass(val=SigningKey[A](pkey, libctx=libctx.clone()))
+}
+
+!package
+fun raw_private[A: SignAlg](key: &SigningKey[A], len: USize) -> Vec[U8] {
+  # The key's expanded encoding sk, "len" bytes, to compare with a vector.
+  let mut out = Vec[U8]::new_filled(len, 0_u8)
+  let (c_out, c_size) = std::cffi::view_ptr_mut(&mut out)
+  let mut written = c_size
+  std::debug::assert(crypto::evp_pkey_get_raw_private_key(key.pkey.raw(), c_out, &mut written) == 1_s32)
+  std::debug::assert(written == c_size)
+  ret out
+}
+
+!package
+fun sign_with_rnd[A: SignAlg](key: &SigningKey[A], msg: &View[U8], context: &View[U8], rnd: &View[U8]) -> Vec[U8] {
+  # ML-DSA signing with its randomness fixed, through OpenSSL's "test-entropy"
+  # param, so the known-answer tests can compare signatures (rnd = 32 zero bytes
+  # is the deterministic variant). Test only: the library always signs hedged.
+  let mut bld = ParamBuilder::new().expect("param builder")
+  case context.is_empty().not { bld.push_octets("context-string\0", &context).expect("context") }
+  bld.push_octets("test-entropy\0", &rnd).expect("test-entropy")
+  let params = bld.build().expect("params")
+  let alg = Handle[SignatureKind]::fetch(key.libctx.get_handle(), A::name.view_ref(), key.libctx.get_props().view_ref()).expect("fetch")
+  let mut ctx = Handle[PKeyCtxKind]::from_pkey(key.libctx.get_handle(), &key.pkey, key.libctx.get_props().view_ref()).expect("pkey ctx")
+  let mut sig = Vec[U8]::new_filled(A::signature_len, 0_u8)
+  ctx.sign(&alg, &params, &msg, &mut sig).expect("sign")
+  ret sig
+}
+
+!private
+fun heap() -> Void {
+  SecureAlloc::init(2_uz ** 20_u32, 2_uz ** 5_u32).expect("secure heap")
+}
+
+!package
+fun dsa_keygen_kat[A: SignAlg](seed_hex: &StrView, pk_hex: &StrView, sk_hex: &StrView) -> Void {
+  # ML-DSA.KeyGen_internal(xi): the key from the seed has public key pk and
+  # expanded private key sk, and exports the same seed.
+  let seed = hex(&seed_hex)
+  let pk = hex(&pk_hex)
+  let sk = hex(&sk_hex)
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key = SigningKey[A]::from_seed(&libctx, &seed).expect("from_seed")
+  std::debug::assert(constant_eq(&key.verifying_key().to_bytes(), &pk))
+  std::debug::assert(constant_eq(&raw_private[A](&key, sk.len()), &sk))
+  let exported = key.seed().expect("seed")
+  std::debug::assert(constant_eq(&exported, &seed))
+  drop(key)
+  drop(exported)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!package
+fun dsa_sign_kat[A: SignAlg](pk_hex: &StrView, sk_hex: &StrView, msg_hex: &StrView, ctx_hex: &StrView, rnd_hex: &StrView, sig_hex: &StrView) -> Void {
+  # ML-DSA.Sign(sk, M, ctx) with randomness rnd is "sig", and the library's
+  # verify accepts it under pk.
+  let pk = hex(&pk_hex)
+  let sk = hex(&sk_hex)
+  let msg = hex(&msg_hex)
+  let context = hex(&ctx_hex)
+  let rnd = hex(&rnd_hex)
+  let sig = hex(&sig_hex)
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key = signing_from_sk[A](&libctx, &sk).expect("sk")
+  let got = sign_with_rnd[A](&key, &msg, &context, &rnd)
+  std::debug::assert(constant_eq(&got, &sig))
+  let verifying = VerifyingKey[A]::from_bytes(&libctx, &pk).expect("pk")
+  std::debug::assert(Signer[A]::verify(&verifying, &msg, &context, &sig).is_pass())
+  drop(key)
+  drop(verifying)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!package
+fun dsa_verify_kat[A: SignAlg](pk_hex: &StrView, msg_hex: &StrView, ctx_hex: &StrView, sig_hex: &StrView, valid: Bool) -> Void {
+  # The library's verify accepts "sig" over (msg, ctx) under pk exactly when
+  # the vector says it is valid.
+  let pk = hex(&pk_hex)
+  let msg = hex(&msg_hex)
+  let context = hex(&ctx_hex)
+  let sig = hex(&sig_hex)
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let verifying = VerifyingKey[A]::from_bytes(&libctx, &pk).expect("pk")
+  std::debug::assert(Signer[A]::verify(&verifying, &msg, &context, &sig).is_pass() == valid)
+  drop(verifying)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

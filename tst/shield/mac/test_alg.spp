@@ -1,0 +1,33 @@
+use shield::digest::alg::Sha256
+use shield::digest::alg::Sha384
+use shield::digest::alg::Sha512
+use shield::digest::alg::Sha512_256
+use shield::digest::alg::Sha3_256
+use shield::digest::alg::Sha3_512
+use shield::mac::alg::Blake2bMac
+use shield::mac::alg::Hmac
+use shield::mac::alg::Kmac128
+use shield::mac::alg::Kmac256
+
+!test
+fun test_hmac_lengths_follow_the_digest() -> Void {
+  # Hmac[D] takes its tag length and minimum key length from D::digest_len.
+  std::debug::assert(Hmac[Sha256]::tag_len == 32_uz)
+  std::debug::assert(Hmac[Sha256]::min_key_len == 32_uz)
+  std::debug::assert(Hmac[Sha384]::tag_len == 48_uz)
+  std::debug::assert(Hmac[Sha512]::tag_len == 64_uz)
+  std::debug::assert(Hmac[Sha512_256]::tag_len == 32_uz)
+  std::debug::assert(Hmac[Sha3_256]::tag_len == 32_uz)
+  std::debug::assert(Hmac[Sha3_512]::min_key_len == 64_uz)
+  std::debug::assert(Hmac[Sha512]::max_key_len == 0_uz)
+}
+
+!test
+fun test_fixed_mac_lengths() -> Void {
+  std::debug::assert(Kmac128::tag_len == 32_uz)
+  std::debug::assert(Kmac128::min_key_len == 16_uz)
+  std::debug::assert(Kmac256::tag_len == 64_uz)
+  std::debug::assert(Kmac256::min_key_len == 32_uz)
+  std::debug::assert(Blake2bMac::tag_len == 64_uz)
+  std::debug::assert(Blake2bMac::max_key_len == 64_uz)
+}

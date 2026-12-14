@@ -1,0 +1,163 @@
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::sign::alg::MlDsa65
+use shield::sign::alg::MlDsa87
+use shield::sign::key::SigningKey
+use shield::sign::sign::Signer
+use shield::x509::cert::Certificate
+use shield::x509::issue::CertIssuer
+use shield::x509::verify::TrustStore
+
+!private
+fun heap() -> Void {
+  # Four ML-DSA keys at once (about 40 KB each in the secure heap).
+  SecureAlloc::init(2_uz ** 20_u32, 2_uz ** 5_u32).expect("secure heap")
+}
+
+!test
+fun test_pq_pki_end_to_end() -> Void {
+  # Root (ML-DSA-87) -> intermediate (ML-DSA-65) -> server and client leaves
+  # (ML-DSA-65), then verification against the root alone.
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let root_key = SigningKey[MlDsa87]::generate(&libctx).expect("root key")
+  let inter_key = SigningKey[MlDsa65]::generate(&libctx).expect("intermediate key")
+  let server_key = SigningKey[MlDsa65]::generate(&libctx).expect("server key")
+  let client_key = SigningKey[MlDsa65]::generate(&libctx).expect("client key")
+
+  let root = CertIssuer::self_signed_ca[MlDsa87](&root_key, "shield test root", 3650_u32).expect("root")
+  let inter = CertIssuer::issue_ca[MlDsa87, MlDsa65](&root, &root_key, &inter_key.verifying_key(), "shield test intermediate", 1825_u32).expect("intermediate")
+  let server = CertIssuer::issue_server[MlDsa65, MlDsa65](&inter, &inter_key, &server_key.verifying_key(), "api.example.com", 90_u32).expect("server")
+  let client = CertIssuer::issue_client[MlDsa65, MlDsa65](&inter, &inter_key, &client_key.verifying_key(), "device-0042", 90_u32).expect("client")
+
+  let mut store = TrustStore::new(&libctx).expect("store")
+  store.add_anchor(&root).expect("anchor")
+  let mut chain = Vec[Certificate]::new()
+  chain.append(inter)
+
+  # The server chain verifies for its host, and the key it yields checks the
+  # server's signatures.
+  let key = store.verify_server[MlDsa65](&server, &chain, "api.example.com").expect("server chain")
+  std::debug::assert(constant_eq(&key.to_bytes(), &server_key.verifying_key().to_bytes()))
+  let msg = hex("68616e647368616b65")
+  let ctx = hex("")
+  let sig = Signer[MlDsa65]::sign(&server_key, &msg, &ctx).expect("sign")
+  std::debug::assert(Signer[MlDsa65]::verify(&key, &msg, &ctx, &sig).is_pass())
+
+  # The client chain verifies for client use.
+  std::debug::assert(store.verify_client[MlDsa65](&client, &chain).is_pass())
+
+  # What must not verify: another host, a client certificate as a server's, the
+  # chain without its intermediate, the wrong key type, and no anchors.
+  std::debug::assert(store.verify_server[MlDsa65](&server, &chain, "evil.example.com").is_fail())
+  std::debug::assert(store.verify_server[MlDsa65](&client, &chain, "device-0042").is_fail())
+  let no_chain = Vec[Certificate]::new()
+  std::debug::assert(store.verify_server[MlDsa65](&server, &no_chain, "api.example.com").is_fail())
+  std::debug::assert(store.verify_server[MlDsa87](&server, &chain, "api.example.com").is_fail())
+  let empty = TrustStore::new(&libctx).expect("store")
+  std::debug::assert(empty.verify_server[MlDsa65](&server, &chain, "api.example.com").is_fail())
+
+  drop(key)
+  drop(store)
+  drop(empty)
+  drop(chain)
+  drop(no_chain)
+  drop(root)
+  drop(server)
+  drop(client)
+  drop(root_key)
+  drop(inter_key)
+  drop(server_key)
+  drop(client_key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_der_round_trip_is_strict() -> Void {
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key = SigningKey[MlDsa65]::generate(&libctx).expect("key")
+  let root = CertIssuer::self_signed_ca[MlDsa65](&key, "der test", 30_u32).expect("root")
+  let der = root.to_der()
+  let again = Certificate::from_der(&libctx, &der).expect("from_der")
+  std::debug::assert(constant_eq(&again.to_der(), &der))
+  std::debug::assert(constant_eq(&again.public_key[MlDsa65]().expect("key").to_bytes(), &key.verifying_key().to_bytes()))
+  std::debug::assert(again.public_key[MlDsa87]().is_fail())
+
+  # Trailing bytes, a truncated encoding and garbage are all rejected.
+  let mut trailing = der.clone()
+  trailing.append(0_u8)
+  std::debug::assert(Certificate::from_der(&libctx, &trailing).is_fail())
+  let truncated = der[0_uz to der.len() - 1_uz]
+  std::debug::assert(Certificate::from_der(&libctx, &truncated).is_fail())
+  std::debug::assert(Certificate::from_der(&libctx, &hex("3082")).is_fail())
+  std::debug::assert(Certificate::from_der(&libctx, &hex("")).is_fail())
+
+  drop(key)
+  drop(root)
+  drop(again)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_issuer_rejects_bad_names() -> Void {
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key = SigningKey[MlDsa65]::generate(&libctx).expect("key")
+  let root = CertIssuer::self_signed_ca[MlDsa65](&key, "names", 30_u32).expect("root")
+  let leaf_key = key.verifying_key()
+  # DNS names: a comma could inject another subjectAltName entry; wildcards,
+  # spaces, empty labels and edge hyphens are refused.
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "a.example.com,DNS:evil.com", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "*.example.com", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "bad name.com", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "a..com", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "-a.com", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "a-.com", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::issue_server[MlDsa65, MlDsa65](&root, &key, &leaf_key, "a-b.example.com", 30_u32).is_pass())
+  # Common names: printable ASCII, 1 to 64 characters.
+  std::debug::assert(CertIssuer::self_signed_ca[MlDsa65](&key, "", 30_u32).is_fail())
+  std::debug::assert(CertIssuer::self_signed_ca[MlDsa65](&key, "tab\there", 30_u32).is_fail())
+  drop(key)
+  drop(root)
+  drop(leaf_key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_chain_expires() -> Void {
+  # Verifying ten years ahead, past the leaf's 90 days, fails with
+  # X509_V_ERR_CERT_HAS_EXPIRED (10). The time is set through the package
+  # verification context, as the public API always verifies as of now.
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key = SigningKey[MlDsa65]::generate(&libctx).expect("key")
+  let root = CertIssuer::self_signed_ca[MlDsa65](&key, "expiry", 3650_u32).expect("root")
+  let leaf = CertIssuer::issue_client[MlDsa65, MlDsa65](&root, &key, &key.verifying_key(), "short-lived", 90_u32).expect("leaf")
+  let mut store = TrustStore::new(&libctx).expect("store")
+  store.add_anchor(&root).expect("anchor")
+  let chain = Vec[Certificate]::new()
+
+  let stack = TrustStore::stack(&chain).expect("stack")
+  let mut now_ctx = store.context(&leaf, &stack).expect("ctx")
+  std::debug::assert(now_ctx.verify().expect("verify") == 0_s32)
+  let mut later = store.context(&leaf, &stack).expect("ctx")
+  later.set_time(2147483647_s64)
+  std::debug::assert(later.verify().expect("verify") == 10_s32)
+
+  drop(now_ctx)
+  drop(later)
+  drop(stack)
+  drop(store)
+  drop(root)
+  drop(leaf)
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

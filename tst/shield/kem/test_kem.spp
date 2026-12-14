@@ -1,0 +1,154 @@
+use shield::cipher::aead::Aead
+use shield::cipher::alg::Aes256Gcm
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::digest::alg::Sha256
+use shield::kdf::hkdf::Hkdf
+use shield::kem::alg::KemAlg
+use shield::kem::alg::MlKem1024
+use shield::kem::alg::MlKem768
+use shield::kem::kem::Kem
+use shield::kem::key::KemPrivateKey
+use shield::kem::key::KemPublicKey
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::tst::kem::kat::encapsulate_with_m
+
+!private
+fun round_trip[A: KemAlg]() -> Void {
+  # Key pair, public key over the wire, encapsulate, decapsulate; the seed
+  # regenerates the same key pair.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let private_key = KemPrivateKey[A]::generate(&libctx).expect("generate")
+  let wire = private_key.public_key().to_bytes()
+  std::debug::assert(wire.len() == A::public_len)
+
+  let public_key = KemPublicKey[A]::from_bytes(&libctx, &wire).expect("from_bytes")
+  let (ct, sent) = Kem[A]::encapsulate(&public_key).expect("encapsulate")
+  std::debug::assert(ct.len() == A::ciphertext_len)
+  std::debug::assert(sent.len() == A::secret_len)
+  let got = Kem[A]::decapsulate(&private_key, &ct).expect("decapsulate")
+  std::debug::assert(constant_eq(&sent, &got))
+
+  let seed = private_key.seed().expect("seed")
+  std::debug::assert(seed.len() == A::seed_len)
+  let again = KemPrivateKey[A]::from_seed(&libctx, &seed).expect("from_seed")
+  std::debug::assert(constant_eq(&again.public_key().to_bytes(), &wire))
+  let got_again = Kem[A]::decapsulate(&again, &ct).expect("decapsulate")
+  std::debug::assert(constant_eq(&sent, &got_again))
+
+  drop(private_key)
+  drop(public_key)
+  drop(again)
+  drop(sent)
+  drop(got)
+  drop(got_again)
+  drop(seed)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_ml_kem_768_round_trip() -> Void {
+  round_trip[MlKem768]()
+}
+
+!test
+fun test_ml_kem_1024_round_trip() -> Void {
+  round_trip[MlKem1024]()
+}
+
+!test
+fun test_kem_rejects_wrong_lengths() -> Void {
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let private_key = KemPrivateKey[MlKem768]::generate(&libctx).expect("generate")
+  let short_pub = Vec[U8]::new_filled(1183_uz, 0_u8)
+  let short_seed = Vec[U8]::new_filled(63_uz, 0_u8)
+  let short_ct = Vec[U8]::new_filled(1087_uz, 0_u8)
+  std::debug::assert(KemPublicKey[MlKem768]::from_bytes(&libctx, &short_pub).is_fail())
+  std::debug::assert(KemPrivateKey[MlKem768]::from_seed(&libctx, &short_seed).is_fail())
+  std::debug::assert(Kem[MlKem768]::decapsulate(&private_key, &short_ct).is_fail())
+  # A 768 public key is not a 1024 one.
+  let wire = private_key.public_key().to_bytes()
+  std::debug::assert(KemPublicKey[MlKem1024]::from_bytes(&libctx, &wire).is_fail())
+  drop(private_key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_kem_secret_through_hkdf_to_aead() -> Void {
+  # The sender and recipient derive the same AEAD key from the shared secret
+  # with Hkdf; a different info, or a tampered ciphertext (implicit rejection),
+  # gives a different key, so the open fails.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let private_key = KemPrivateKey[MlKem768]::generate(&libctx).expect("generate")
+  let public_key = private_key.public_key()
+  let salt = hex("")
+  let info = hex("7368696561642d746573742076312e30")
+  let other_info = hex("7368696561642d746573742076322e30")
+  let aad = hex("")
+  let pt = hex("68656c6c6f2c20706f73742d7175616e74756d")
+
+  let (ct, sent) = Kem[MlKem768]::encapsulate(&public_key).expect("encapsulate")
+  let sender_key = Hkdf[Sha256]::derive_key[Aes256Gcm](&libctx, &sent, &salt, &info).expect("hkdf")
+  let mut sender = Aead[Aes256Gcm]::new(&libctx, sender_key).expect("aead")
+  let sealed = sender.seal(&aad, &pt).expect("seal")
+
+  let got = Kem[MlKem768]::decapsulate(&private_key, &ct).expect("decapsulate")
+  let recipient_key = Hkdf[Sha256]::derive_key[Aes256Gcm](&libctx, &got, &salt, &info).expect("hkdf")
+  let recipient = Aead[Aes256Gcm]::new(&libctx, recipient_key).expect("aead")
+  let opened = recipient.open(&aad, &sealed).expect("open")
+  std::debug::assert(constant_eq(&opened, &pt))
+
+  let wrong_info_key = Hkdf[Sha256]::derive_key[Aes256Gcm](&libctx, &got, &salt, &other_info).expect("hkdf")
+  let wrong_info = Aead[Aes256Gcm]::new(&libctx, wrong_info_key).expect("aead")
+  std::debug::assert(wrong_info.open(&aad, &sealed).is_fail())
+
+  let zero_ct = Vec[U8]::new_filled(1088_uz, 0_u8)
+  let rejected = Kem[MlKem768]::decapsulate(&private_key, &zero_ct).expect("implicit rejection")
+  std::debug::assert(constant_eq(&rejected, &got).not)
+  let tampered_key = Hkdf[Sha256]::derive_key[Aes256Gcm](&libctx, &rejected, &salt, &info).expect("hkdf")
+  let tampered = Aead[Aes256Gcm]::new(&libctx, tampered_key).expect("aead")
+  std::debug::assert(tampered.open(&aad, &sealed).is_fail())
+
+  drop(private_key)
+  drop(public_key)
+  drop(sent)
+  drop(got)
+  drop(rejected)
+  drop(sender)
+  drop(recipient)
+  drop(wrong_info)
+  drop(tampered)
+  drop(opened)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_fixed_m_repeats_and_decapsulates() -> Void {
+  # The test helper's fixed m makes encapsulation deterministic, and what it
+  # produces still decapsulates with the library's decapsulate.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let private_key = KemPrivateKey[MlKem1024]::generate(&libctx).expect("generate")
+  let public_key = private_key.public_key()
+  let m = Vec[U8]::new_filled(32_uz, 0x42_u8)
+  let (ct1, ss1) = encapsulate_with_m[MlKem1024](&public_key, &m)
+  let (ct2, ss2) = encapsulate_with_m[MlKem1024](&public_key, &m)
+  std::debug::assert(constant_eq(&ct1, &ct2))
+  std::debug::assert(constant_eq(&ss1, &ss2))
+  let got = Kem[MlKem1024]::decapsulate(&private_key, &ct1).expect("decapsulate")
+  std::debug::assert(constant_eq(&got, &ss1))
+  drop(private_key)
+  drop(public_key)
+  drop(ss1)
+  drop(ss2)
+  drop(got)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

@@ -1,0 +1,120 @@
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::digest::alg::DigestAlg
+use shield::digest::digest::Digest
+use shield::mem::ct::constant_eq
+
+!package
+fun digest_kat[A: DigestAlg](msg_hex: &StrView, md_hex: &StrView) -> Void {
+  # Known-answer test for a digest: hash "msg" in one shot, then again over
+  # three updates (the first half, nothing, the second half), and check both
+  # against "md". Both arguments are hex text.
+  # @let msg_hex: The message; may be empty.
+  # @let md_hex: The expected digest, exactly A::digest_len bytes.
+
+  let msg = hex(&msg_hex)
+  let md = hex(&md_hex)
+
+  let libctx = LibCtx::new_default().expect("libctx")
+  let one_shot = Digest[A]::hash(&libctx, &msg).expect("hash")
+  std::debug::assert(constant_eq(&one_shot, &md))
+
+  let half = msg.len() / 2_uz
+  let first = msg[0_uz to half]
+  let second = msg[half to msg.len()]
+  let empty = Vec[U8]::new()
+  let mut digest = Digest[A]::new(&libctx).expect("new")
+  digest.update(&first).expect("update first half")
+  digest.update(&empty).expect("update empty")
+  digest.update(&second).expect("update second half")
+  let streamed = digest.finish().expect("finish")
+  std::debug::assert(constant_eq(&streamed, &md))
+}
+
+!package
+fun digest_fill_kat[A: DigestAlg](fill: U8, len: USize, md_hex: &StrView) -> Void {
+  # Known-answer test for a message of "len" copies of "fill", streamed through
+  # update in chunks of up to 1 MiB, so no test holds the whole message.
+  # @let fill: The byte the message repeats.
+  # @let len: The message length in bytes; more than zero.
+  # @let md_hex: The expected digest as hex text, exactly A::digest_len bytes.
+
+  let md = hex(&md_hex)
+  let libctx = LibCtx::new_default().expect("libctx")
+  let chunk = Vec[U8]::new_filled(len.min(2_uz ** 20_u32), fill)
+  let mut digest = Digest[A]::new(&libctx).expect("new")
+  let mut left = len
+  loop left >= chunk.len() {
+    digest.update(&chunk).expect("update")
+    left -= chunk.len()
+  }
+  let tail = chunk[0_uz to left]
+  digest.update(&tail).expect("update tail")
+  let got = digest.finish().expect("finish")
+  std::debug::assert(constant_eq(&got, &md))
+}
+
+!package
+fun digest_monte[A: DigestAlg](seed_hex: &StrView, want_hex: &StrView) -> Void {
+  # The SHAVS Monte Carlo test (section 6.4): MD0 = MD1 = MD2 = Seed, then
+  # MDi = SHA(MD(i-3) || MD(i-2) || MD(i-1)) for i = 3 to 1002; MD1002 is the
+  # checkpoint, and seeds the next of the 100.
+  # @let seed_hex: The seed as hex text, A::digest_len bytes.
+  # @let want_hex: The 100 checkpoints as hex text, concatenated.
+
+  let seed = hex(&seed_hex)
+  let want = hex(&want_hex)
+
+  let n = A::digest_len
+  std::debug::assert(want.len() == 100_uz * n)
+  let libctx = LibCtx::new_default().expect("libctx")
+  let mut md = Vec[U8]::from(&seed)
+  let mut j = 0_uz
+  loop j < 100_uz {
+    let mut a = md.clone()
+    let mut b = md.clone()
+    let mut c = md
+    let mut i = 0_uz
+    loop i < 1000_uz {
+      let mut m = Vec[U8]::new_with_capacity(3_uz * n)
+      m.append_from_view(&a)
+      m.append_from_view(&b)
+      m.append_from_view(&c)
+      a = b
+      b = c
+      c = Digest[A]::hash(&libctx, &m).expect("hash")
+      i += 1_uz
+    }
+    let checkpoint = want[j * n to (j + 1_uz) * n]
+    std::debug::assert(constant_eq(&c, &checkpoint))
+    md = c
+    j += 1_uz
+  }
+}
+
+!package
+fun digest_monte_sha3[A: DigestAlg](seed_hex: &StrView, want_hex: &StrView) -> Void {
+  # The SHA3VS Monte Carlo test (section 6.2.3), which chains differently from
+  # SHA-2's: MD0 = Seed, then MDi = SHA3(MD(i-1)) for i = 1 to 1000; MD1000 is
+  # the checkpoint, and seeds the next of the 100.
+  # @let seed_hex: The seed as hex text, A::digest_len bytes.
+  # @let want_hex: The 100 checkpoints as hex text, concatenated.
+
+  let seed = hex(&seed_hex)
+  let want = hex(&want_hex)
+  let n = A::digest_len
+  std::debug::assert(want.len() == 100_uz * n)
+  let libctx = LibCtx::new_default().expect("libctx")
+  let mut md = Vec[U8]::from(&seed)
+  let mut j = 0_uz
+  loop j < 100_uz {
+    let mut i = 0_uz
+    loop i < 1000_uz {
+      md = Digest[A]::hash(&libctx, &md).expect("hash")
+      i += 1_uz
+    }
+    let checkpoint = want[j * n to (j + 1_uz) * n]
+    std::debug::assert(constant_eq(&md, &checkpoint))
+    j += 1_uz
+  }
+}

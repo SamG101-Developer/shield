@@ -1,0 +1,77 @@
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::mem::types::SecureVec
+use shield::sys::handles::Handle
+use shield::sys::handles::LibCtxKind
+use shield::sys::handles::PKeyCtxKind
+use shield::sys::handles::PKeyKind
+use shield::sys::params::ParamBuilder
+
+!private
+fun secret(len: USize) -> SecureVec[U8] {
+  ret SecureVec[U8]::new_filled_in(len, 0_u8, SecureAlloc)
+}
+
+!test
+fun test_ml_kem_768_round_trip() -> Void {
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = Handle[LibCtxKind]::new().expect("libctx")
+  let name = "ML-KEM-768\0"
+  let props = "\0"
+
+  let pair = Handle[PKeyKind]::generate(&libctx, name.view_ref(), props.view_ref()).expect("generate")
+  std::debug::assert(pair.is_a(name.view_ref()))
+  std::debug::assert(pair.is_a("ML-KEM-1024\0".view_ref()).not)
+
+  # The public key and the seed, at their FIPS 203 sizes.
+  let mut ek = Vec[U8]::new_filled(1184_uz, 0_u8)
+  pair.get_raw_public(&mut ek).expect("public")
+  let mut seed = secret(64_uz)
+  pair.get_secret_param("seed\0".view_ref(), &mut seed).expect("seed")
+
+  # Encapsulate to a public-only key, decapsulate with the pair.
+  let public = Handle[PKeyKind]::from_raw_public(&libctx, name.view_ref(), props.view_ref(), &ek).expect("from public")
+  let mut enc = Handle[PKeyCtxKind]::from_pkey(&libctx, &public, props.view_ref()).expect("enc ctx")
+  let mut ct = Vec[U8]::new_filled(1088_uz, 0_u8)
+  let mut ss_sent = secret(32_uz)
+  enc.encapsulate(&mut ct, &mut ss_sent).expect("encapsulate")
+  let mut dec = Handle[PKeyCtxKind]::from_pkey(&libctx, &pair, props.view_ref()).expect("dec ctx")
+  let mut ss_got = secret(32_uz)
+  dec.decapsulate(&ct, &mut ss_got).expect("decapsulate")
+  std::debug::assert(constant_eq(&ss_sent, &ss_got))
+
+  # The seed regenerates the same key pair.
+  let mut bld = ParamBuilder::new().expect("bld")
+  bld.push_octets("seed\0", &seed).expect("push seed")
+  let params = bld.build().expect("params")
+  let again = Handle[PKeyKind]::generate_with(&libctx, name.view_ref(), props.view_ref(), &params).expect("from seed")
+  let mut ek2 = Vec[U8]::new_filled(1184_uz, 0_u8)
+  again.get_raw_public(&mut ek2).expect("public")
+  std::debug::assert(constant_eq(&ek, &ek2))
+
+  # Implicit rejection: a tampered ciphertext still decapsulates, to another
+  # secret; a ciphertext of the wrong length fails.
+  let mut tampered = ct.clone()
+  tampered.append(0_u8)
+  let bad_len = tampered[0_uz to 1087_uz]
+  let mut ss_bad = secret(32_uz)
+  std::debug::assert(dec.decapsulate(&bad_len, &mut ss_bad).is_fail())
+  let mut flipped = Vec[U8]::new_filled(1088_uz, 0_u8)
+  let mut ss_flip = secret(32_uz)
+  dec.decapsulate(&flipped, &mut ss_flip).expect("decapsulate garbage")
+  std::debug::assert(constant_eq(&ss_flip, &ss_got).not)
+
+  drop(pair)
+  drop(public)
+  drop(again)
+  drop(enc)
+  drop(dec)
+  drop(seed)
+  drop(ss_sent)
+  drop(ss_got)
+  drop(ss_bad)
+  drop(ss_flip)
+  drop(params)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

@@ -1,0 +1,103 @@
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::sign::alg::MlDsa65
+use shield::sign::alg::MlDsa87
+use shield::sign::alg::SignAlg
+use shield::sign::key::SigningKey
+use shield::sign::key::VerifyingKey
+use shield::sign::sign::Signer
+
+!private
+fun round_trip[A: SignAlg]() -> Void {
+  # Key pair, public key published as bytes, sign, verify; the seed regenerates
+  # the same key pair, whose signatures also verify.
+  SecureAlloc::init(2_uz ** 20_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let signing = SigningKey[A]::generate(&libctx).expect("generate")
+  let published = signing.verifying_key().to_bytes()
+  std::debug::assert(published.len() == A::public_len)
+  let verifying = VerifyingKey[A]::from_bytes(&libctx, &published).expect("from_bytes")
+
+  let msg = hex("7369676e206d65")
+  let ctx = hex("736869656c642d74657374")
+  let sig = Signer[A]::sign(&signing, &msg, &ctx).expect("sign")
+  std::debug::assert(sig.len() == A::signature_len)
+  std::debug::assert(Signer[A]::verify(&verifying, &msg, &ctx, &sig).is_pass())
+
+  let seed = signing.seed().expect("seed")
+  std::debug::assert(seed.len() == A::seed_len)
+  let again = SigningKey[A]::from_seed(&libctx, &seed).expect("from_seed")
+  std::debug::assert(constant_eq(&again.verifying_key().to_bytes(), &published))
+  let sig2 = Signer[A]::sign(&again, &msg, &ctx).expect("sign")
+  std::debug::assert(Signer[A]::verify(&verifying, &msg, &ctx, &sig2).is_pass())
+
+  # Hedged signing: the two signatures differ, and both verify.
+  std::debug::assert(constant_eq(&sig, &sig2).not)
+
+  drop(signing)
+  drop(verifying)
+  drop(again)
+  drop(seed)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_ml_dsa_65_round_trip() -> Void {
+  round_trip[MlDsa65]()
+}
+
+!test
+fun test_ml_dsa_87_round_trip() -> Void {
+  round_trip[MlDsa87]()
+}
+
+!test
+fun test_ml_dsa_rejects_what_it_should() -> Void {
+  SecureAlloc::init(2_uz ** 20_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let signing = SigningKey[MlDsa65]::generate(&libctx).expect("generate")
+  let verifying = signing.verifying_key()
+  let other = SigningKey[MlDsa65]::generate(&libctx).expect("generate").verifying_key()
+  let msg = hex("6d657373616765")
+  let other_msg = hex("6d657373616766")
+  let ctx = hex("6170702d61")
+  let other_ctx = hex("6170702d62")
+  let empty = hex("")
+  let sig = Signer[MlDsa65]::sign(&signing, &msg, &ctx).expect("sign")
+
+  # Each change is rejected: message, context (including none), key, the
+  # signature's bytes, and its length.
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &other_msg, &ctx, &sig).is_fail())
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &msg, &other_ctx, &sig).is_fail())
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &msg, &empty, &sig).is_fail())
+  std::debug::assert(Signer[MlDsa65]::verify(&other, &msg, &ctx, &sig).is_fail())
+  let zero_sig = Vec[U8]::new_filled(3309_uz, 0_u8)
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &msg, &ctx, &zero_sig).is_fail())
+  let short_sig = sig[0_uz to 3308_uz]
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &msg, &ctx, &short_sig).is_fail())
+
+  # The context string limit is 255 bytes, for signing and verifying.
+  let at_limit = Vec[U8]::new_filled(255_uz, 0x63_u8)
+  let over = Vec[U8]::new_filled(256_uz, 0x63_u8)
+  let sig_limit = Signer[MlDsa65]::sign(&signing, &msg, &at_limit).expect("sign at limit")
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &msg, &at_limit, &sig_limit).is_pass())
+  std::debug::assert(Signer[MlDsa65]::sign(&signing, &msg, &over).is_fail())
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &msg, &over, &sig).is_fail())
+
+  # Key and seed lengths.
+  let short_pub = Vec[U8]::new_filled(1951_uz, 0_u8)
+  let short_seed = Vec[U8]::new_filled(31_uz, 0_u8)
+  std::debug::assert(VerifyingKey[MlDsa65]::from_bytes(&libctx, &short_pub).is_fail())
+  std::debug::assert(SigningKey[MlDsa65]::from_seed(&libctx, &short_seed).is_fail())
+  let published = verifying.to_bytes()
+  std::debug::assert(VerifyingKey[MlDsa87]::from_bytes(&libctx, &published).is_fail())
+
+  drop(signing)
+  drop(verifying)
+  drop(other)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

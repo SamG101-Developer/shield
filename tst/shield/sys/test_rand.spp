@@ -1,0 +1,47 @@
+use shield::mem::ct::constant_eq
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sys::handles::Handle
+use shield::sys::handles::LibCtxKind
+
+# Output can't be checked against known values, so these check the contract:
+# the whole buffer is filled, and two draws differ. A false failure needs a
+# 2^-256 collision, or all-zero output, from a working DRBG.
+
+!test
+fun test_rand_bytes_fills_and_differs() -> Void {
+  let libctx = Handle[LibCtxKind]::new().expect("libctx")
+  let zero = Vec[U8]::from(&[0_u8; 32_uz])
+  let mut a = Vec[U8]::from(&[0_u8; 32_uz])
+  let mut b = Vec[U8]::from(&[0_u8; 32_uz])
+
+  libctx.rand_bytes(&mut a).expect("rand a")
+  libctx.rand_bytes(&mut b).expect("rand b")
+  std::debug::assert(constant_eq(&a, &zero).not)
+  std::debug::assert(constant_eq(&a, &b).not)
+}
+
+!test
+fun test_rand_bytes_empty() -> Void {
+  let libctx = Handle[LibCtxKind]::new().expect("libctx")
+  let mut empty = Vec[U8]::from(&[0_u8; 0_uz])
+  libctx.rand_bytes(&mut empty).expect("rand empty")
+}
+
+!test
+fun test_rand_priv_bytes_secure() -> Void {
+  SecureAlloc::init(2_uz ** 12_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = Handle[LibCtxKind]::new().expect("libctx")
+  let zero = Vec[U8]::from(&[0_u8; 32_uz])
+  let mut key = SecureVec[U8]::new_with_capacity_in(32_uz, SecureAlloc)
+  key.append_from_view(&zero)
+
+  libctx.rand_priv_bytes(&mut key).expect("rand priv")
+  std::debug::assert(constant_eq(&key, &zero).not)
+
+  # Release the secure key, and the libctx whose private DRBG RAND_priv_bytes
+  # set up in the secure heap, before checking the secure heap is empty.
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

@@ -1,0 +1,113 @@
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::mac::alg::KmacAlg
+use shield::mac::alg::MacAlg
+use shield::mac::key::MacKey
+use shield::mac::mac::Mac
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::mem::types::SecureVec
+
+!package
+fun mac_kat[A: MacAlg](key_hex: &StrView, msg_hex: &StrView, tag_hex: &StrView) -> Void {
+  # Known-answer test for a MAC: the tag of "msg" under "key", one-shot and over
+  # three updates (first half, nothing, second half), starts with "tag". A
+  # full-length tag must then verify, and an all-zero one must not; a shorter
+  # (truncated) tag must not verify either, as shield never truncates. Every
+  # argument is hex text.
+  # @let key_hex: The key; any length, as the vectors' keys are often shorter
+  #   than A::min_key_len.
+  # @let msg_hex: The message; may be empty.
+  # @let tag_hex: The expected tag: A::tag_len bytes, or fewer for a truncated
+  #   HMAC vector, which is then a prefix of the full tag.
+
+  let key_bytes = hex(&key_hex)
+  let msg = hex(&msg_hex)
+  let tag = hex(&tag_hex)
+  std::debug::assert(tag.len() <= A::tag_len)
+
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let mut secret = SecureVec[U8]::new_with_capacity_in(key_bytes.len(), SecureAlloc)
+  secret.append_from_view(&key_bytes)
+  let key = MacKey[A](bytes=secret)
+
+  let full = Mac[A]::compute(&libctx, &key, &msg).expect("compute")
+  std::debug::assert(full.len() == A::tag_len)
+  let head = full[0_uz to tag.len()]
+  std::debug::assert(constant_eq(&head, &tag))
+
+  let half = msg.len() / 2_uz
+  let first = msg[0_uz to half]
+  let second = msg[half to msg.len()]
+  let empty = Vec[U8]::new()
+  let mut mac = Mac[A]::new(&libctx, &key).expect("new")
+  mac.update(&first).expect("update first half")
+  mac.update(&empty).expect("update empty")
+  mac.update(&second).expect("update second half")
+  let streamed = mac.finish().expect("finish")
+  std::debug::assert(constant_eq(&streamed, &full))
+
+  # An all-zero tag of the full length: wrong for every vector used here.
+  let zero_tag = Vec[U8]::new_filled(A::tag_len, 0_u8)
+  std::debug::assert(Mac[A]::check(&libctx, &key, &msg, &zero_tag).is_fail())
+  let verified = Mac[A]::check(&libctx, &key, &msg, &tag)
+  std::debug::assert(verified.is_pass() == (tag.len() == A::tag_len))
+
+  # Release all secure memory before checking the secure heap is empty.
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!package
+fun kmac_kat[A: MacAlg and KmacAlg](key_hex: &StrView, msg_hex: &StrView, custom_hex: &StrView, tag_hex: &StrView) -> Void {
+  # Known-answer test for KMAC with a customisation string: the tag of "msg"
+  # under "key" and "custom", one-shot and over two updates, is "tag", and it
+  # verifies. The string must separate domains: an empty one gives new's tag,
+  # and a tag never verifies under a different string. Every argument is hex.
+  # @let key_hex: The key; any length.
+  # @let msg_hex: The message; may be empty.
+  # @let custom_hex: The customisation string; may be empty.
+  # @let tag_hex: The expected tag, exactly A::tag_len bytes.
+
+  let key_bytes = hex(&key_hex)
+  let msg = hex(&msg_hex)
+  let custom = hex(&custom_hex)
+  let tag = hex(&tag_hex)
+  std::debug::assert(tag.len() == A::tag_len)
+
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let mut secret = SecureVec[U8]::new_with_capacity_in(key_bytes.len(), SecureAlloc)
+  secret.append_from_view(&key_bytes)
+  let key = MacKey[A](bytes=secret)
+
+  let one_shot = Mac[A]::compute_custom(&libctx, &key, &custom, &msg).expect("compute")
+  std::debug::assert(constant_eq(&one_shot, &tag))
+
+  let half = msg.len() / 2_uz
+  let first = msg[0_uz to half]
+  let second = msg[half to msg.len()]
+  let mut mac = Mac[A]::new_custom(&libctx, &key, &custom).expect("new")
+  mac.update(&first).expect("update first half")
+  mac.update(&second).expect("update second half")
+  let streamed = mac.finish().expect("finish")
+  std::debug::assert(constant_eq(&streamed, &tag))
+
+  std::debug::assert(Mac[A]::check_custom(&libctx, &key, &custom, &msg, &tag).is_pass())
+  let zero_tag = Vec[U8]::new_filled(A::tag_len, 0_u8)
+  std::debug::assert(Mac[A]::check_custom(&libctx, &key, &custom, &msg, &zero_tag).is_fail())
+
+  # Domain separation: a different string (one more byte) rejects the tag, and
+  # an empty string is the same as new, with no customisation.
+  let mut other = custom.clone()
+  other.append(0x21_u8)
+  std::debug::assert(Mac[A]::check_custom(&libctx, &key, &other, &msg, &tag).is_fail())
+  std::debug::assert(Mac[A]::check(&libctx, &key, &msg, &tag).is_pass() == custom.is_empty())
+
+  # Release all secure memory before checking the secure heap is empty.
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

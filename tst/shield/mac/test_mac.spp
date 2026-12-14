@@ -1,0 +1,130 @@
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::digest::alg::Sha256
+use shield::mac::alg::Blake2bMac
+use shield::mac::alg::Hmac
+use shield::mac::alg::Kmac128
+use shield::mac::alg::Kmac256
+use shield::mac::key::MacKey
+use shield::mac::mac::Mac
+use shield::mem::alloc::SecureAlloc
+use shield::mem::ct::constant_eq
+use shield::mem::types::SecureVec
+
+!private
+fun secure(bytes: &View[U8]) -> SecureVec[U8] {
+  # A copy of "bytes" in secure memory; the secure heap must be up.
+  let mut out = SecureVec[U8]::new_with_capacity_in(bytes.len(), SecureAlloc)
+  out.append_from_view(&bytes)
+  ret out
+}
+
+!test
+fun test_hmac_sha256_rfc4231_case_6() -> Void {
+  # RFC 4231 4.7: a 131-byte key, longer than the block, so HMAC hashes it first.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key_bytes = Vec[U8]::new_filled(131_uz, 0xaa_u8)
+  let key = MacKey[Hmac[Sha256]]::from_secure(secure(&key_bytes)).expect("key")
+  let msg = hex("54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374")
+  let want = hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+
+  let tag = Mac[Hmac[Sha256]]::compute(&libctx, &key, &msg).expect("compute")
+  std::debug::assert(constant_eq(&tag, &want))
+
+  # The same message over two updates gives the same tag.
+  let half = msg.len() / 2_uz
+  let first = msg[0_uz to half]
+  let second = msg[half to msg.len()]
+  let mut mac = Mac[Hmac[Sha256]]::new(&libctx, &key).expect("new")
+  mac.update(&first).expect("update")
+  mac.update(&second).expect("update")
+  std::debug::assert(constant_eq(&mac.finish().expect("finish"), &want))
+
+  # verify: the right tag passes; a changed byte and a truncated tag fail.
+  std::debug::assert(Mac[Hmac[Sha256]]::check(&libctx, &key, &msg, &want).is_pass())
+  let mut wrong = want.clone()
+  wrong.append(0_u8)
+  let truncated = want[0_uz to 16_uz]
+  let flipped = hex("70e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+  std::debug::assert(Mac[Hmac[Sha256]]::check(&libctx, &key, &msg, &flipped).is_fail())
+  std::debug::assert(Mac[Hmac[Sha256]]::check(&libctx, &key, &msg, &truncated).is_fail())
+  std::debug::assert(Mac[Hmac[Sha256]]::check(&libctx, &key, &msg, &wrong).is_fail())
+
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_mac_key_lengths() -> Void {
+  # Keys outside [min_key_len, max_key_len] are rejected.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let short = Vec[U8]::new_filled(31_uz, 1_u8)
+  let ok = Vec[U8]::new_filled(32_uz, 1_u8)
+  let long = Vec[U8]::new_filled(65_uz, 1_u8)
+  std::debug::assert(MacKey[Hmac[Sha256]]::from_secure(secure(&short)).is_fail())
+  std::debug::assert(MacKey[Hmac[Sha256]]::from_secure(secure(&ok)).is_pass())
+  std::debug::assert(MacKey[Blake2bMac]::from_secure(secure(&long)).is_fail())
+  std::debug::assert(MacKey[Blake2bMac]::from_secure(secure(&ok)).is_pass())
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_every_mac_kind_runs() -> Void {
+  # Each param path (HMAC "digest", KMAC and BLAKE2BMAC "size") initialises,
+  # and the tag has A::tag_len bytes (new aborts otherwise).
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let msg = hex("616263")
+  let k1 = MacKey[Kmac128]::generate(&libctx).expect("key")
+  let k2 = MacKey[Blake2bMac]::generate(&libctx).expect("key")
+  let t1 = Mac[Kmac128]::compute(&libctx, &k1, &msg).expect("kmac")
+  let t2 = Mac[Blake2bMac]::compute(&libctx, &k2, &msg).expect("blake2bmac")
+  std::debug::assert(t1.len() == 32_uz)
+  std::debug::assert(t2.len() == 64_uz)
+  std::debug::assert(Mac[Kmac128]::check(&libctx, &k1, &msg, &t1).is_pass())
+  std::debug::assert(Mac[Blake2bMac]::check(&libctx, &k2, &msg, &t2).is_pass())
+  drop(k1)
+  drop(k2)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_kmac_custom_length_limit() -> Void {
+  # A customisation string may be at most 512 bytes; a longer one is refused
+  # before reaching OpenSSL.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key = MacKey[Kmac256]::generate(&libctx).expect("key")
+  let at_limit = Vec[U8]::new_filled(512_uz, 0x41_u8)
+  let over = Vec[U8]::new_filled(513_uz, 0x41_u8)
+  std::debug::assert(Mac[Kmac256]::new_custom(&libctx, &key, &at_limit).is_pass())
+  std::debug::assert(Mac[Kmac256]::new_custom(&libctx, &key, &over).is_fail())
+  drop(key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_kmac_key_max_len() -> Void {
+  # OpenSSL's KMAC takes keys of at most 512 bytes (KMAC_MAX_KEY), so a 512-byte
+  # key makes a working MAC, and a 513-byte one is rejected as a key.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let at_max = Vec[U8]::new_filled(512_uz, 1_u8)
+  let over = Vec[U8]::new_filled(513_uz, 1_u8)
+
+  let k128 = MacKey[Kmac128]::from_secure(secure(&at_max)).expect("512 key")
+  let k256 = MacKey[Kmac256]::from_secure(secure(&at_max)).expect("512 key")
+  std::debug::assert(Mac[Kmac128]::new(&libctx, &k128).is_pass())
+  std::debug::assert(Mac[Kmac256]::new(&libctx, &k256).is_pass())
+  std::debug::assert(MacKey[Kmac128]::from_secure(secure(&over)).is_fail())
+  std::debug::assert(MacKey[Kmac256]::from_secure(secure(&over)).is_fail())
+
+  drop(k128)
+  drop(k256)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}

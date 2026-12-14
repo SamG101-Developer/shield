@@ -1,0 +1,103 @@
+# The RFC 7253 Appendix A iterative test, for the 128-bit tag parameter sets. It
+# runs 384 encryptions over every length of aad and plaintext from 0 to 127
+# bytes, then authenticates their concatenated output (22,400 bytes) as the aad
+# of one last encryption, whose tag is the expected value. The expected tags are
+# in tst/vectors/rfc7253/vectors.json under "iterative".
+
+use shield::mem::ct::constant_eq
+use shield::cipher::aead::Aead
+use shield::cipher::alg::AeadAlg
+use shield::cipher::alg::Aes128Ocb
+use shield::cipher::alg::Aes192Ocb
+use shield::cipher::alg::Aes256Ocb
+use shield::core::context::LibCtx
+use shield::mem::alloc::SecureAlloc
+use shield::tst::cipher::kat::new_aead
+use shield::tst::cipher::kat::zeroed
+
+# RFC 7253 A, AEAD_AES_128_OCB_TAGLEN128.
+
+!test
+fun test_aes_128_ocb_iterative() -> Void {
+  let want = Vec[U8]::from(&[
+    0x67_u8, 0xe9_u8, 0x44_u8, 0xd2_u8, 0x32_u8, 0x56_u8, 0xc5_u8, 0xe0_u8,
+    0xb6_u8, 0xc6_u8, 0x1f_u8, 0xa2_u8, 0x2f_u8, 0xdf_u8, 0x1e_u8, 0xa2_u8])
+  ocb_iterative[Aes128Ocb](&want)
+}
+
+# RFC 7253 A, AEAD_AES_192_OCB_TAGLEN128.
+
+!test
+fun test_aes_192_ocb_iterative() -> Void {
+  let want = Vec[U8]::from(&[
+    0xf6_u8, 0x73_u8, 0xf2_u8, 0xc3_u8, 0xe7_u8, 0x17_u8, 0x4a_u8, 0xae_u8,
+    0x7b_u8, 0xae_u8, 0x98_u8, 0x6c_u8, 0xa9_u8, 0xf2_u8, 0x9e_u8, 0x17_u8])
+  ocb_iterative[Aes192Ocb](&want)
+}
+
+# RFC 7253 A, AEAD_AES_256_OCB_TAGLEN128.
+
+!test
+fun test_aes_256_ocb_iterative() -> Void {
+  let want = Vec[U8]::from(&[
+    0xd9_u8, 0x0e_u8, 0xb8_u8, 0xe9_u8, 0xc9_u8, 0x77_u8, 0xc8_u8, 0x8b_u8,
+    0x79_u8, 0xdd_u8, 0x79_u8, 0x3d_u8, 0x7f_u8, 0xfa_u8, 0x16_u8, 0x1c_u8])
+  ocb_iterative[Aes256Ocb](&want)
+}
+
+!private
+fun ocb_iterative[A: AeadAlg](want: &View[U8]) -> Void {
+  # Run the iterative test for one key size, and check the final tag.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+
+  # K = zeros(KEYLEN-8) || num2str(TAGLEN,8), with TAGLEN 128.
+  let mut key = zeroed(A::key_len - 1_uz)
+  key.append(128_u8)
+  let mut aead = new_aead[A](&libctx, &key)
+
+  # C = C || OCB-ENCRYPT(K,N,S,S) || OCB-ENCRYPT(K,N,<>,S) || OCB-ENCRYPT(K,N,S,<>)
+  # for S = zeros(8i), with the nonce counting up from 1.
+  let mut c = Vec[U8]::new()
+  let mut i = 0_uz
+  loop i < 128_uz {
+    let s = zeroed(i)
+    let empty = Vec[U8]::new()
+    append_encryption[A](&mut aead, 3_uz * i + 1_uz, &s, &s, &mut c)
+    append_encryption[A](&mut aead, 3_uz * i + 2_uz, &empty, &s, &mut c)
+    append_encryption[A](&mut aead, 3_uz * i + 3_uz, &s, &empty, &mut c)
+    i += 1_uz
+  }
+  std::debug::assert(c.len() == 22400_uz)
+
+  # Output : OCB-ENCRYPT(K,num2str(385,96),C,<empty string>), which is only a tag.
+  let nonce = nonce_of(385_uz)
+  let empty = Vec[U8]::new()
+  let sealed = aead.seal_with_nonce(&nonce, &c, &empty).expect("seal")
+  std::debug::assert(sealed.len() == A::nonce_len + A::tag_len)
+  let tag = sealed[A::nonce_len to sealed.len()]
+  std::debug::assert(constant_eq(&tag, &want))
+
+  # Release the key (secure memory) before checking the secure heap is empty.
+  drop(aead)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!private
+fun append_encryption[A: AeadAlg](aead: &mut Aead[A], n: USize, aad: &View[U8], pt: &View[U8], c: &mut Vec[U8]) -> Void {
+  # C = C || OCB-ENCRYPT(K, num2str(n,96), A, P): the ciphertext, then the tag,
+  # which is the sealed output without its leading nonce.
+  let nonce = nonce_of(n)
+  let sealed = aead.seal_with_nonce(&nonce, &aad, &pt).expect("seal")
+  let body = sealed[A::nonce_len to sealed.len()]
+  c.append_from_view(&body)
+}
+
+!private
+fun nonce_of(n: USize) -> Vec[U8] {
+  # num2str(n,96): "n" as a 12-byte big-endian number; at most 385 here.
+  let mut nonce = zeroed(10_uz)
+  nonce.append(U8::from(n >> 8_u32))
+  nonce.append(U8::from(n & 0xff_uz))
+  ret nonce
+}

@@ -1,0 +1,43 @@
+use shield::core::encoding::hex
+use shield::core::encoding::try_hex
+use shield::mem::ct::constant_eq
+
+!test
+fun test_try_hex_decodes_both_cases() -> Void {
+  let want = Vec[U8]::from(&[0x00_u8, 0x7f_u8, 0xab_u8, 0xcd_u8, 0xef_u8, 0xff_u8])
+  let lower = try_hex("007fabcdefff").expect("lower")
+  let upper = try_hex("007FABCDEFFF").expect("upper")
+  let mixed = try_hex("007fAbCdEfFf").expect("mixed")
+  std::debug::assert(constant_eq(&lower, &want))
+  std::debug::assert(constant_eq(&upper, &want))
+  std::debug::assert(constant_eq(&mixed, &want))
+}
+
+!test
+fun test_try_hex_empty() -> Void {
+  let out = try_hex("").expect("empty")
+  std::debug::assert(out.is_empty())
+}
+
+!test
+fun test_try_hex_rejects_odd_length() -> Void {
+  std::debug::assert(try_hex("abc").is_none())
+  std::debug::assert(try_hex("0").is_none())
+}
+
+!test
+fun test_try_hex_rejects_non_hex() -> Void {
+  std::debug::assert(try_hex("0g").is_none())
+  std::debug::assert(try_hex("0x00").is_none())
+  std::debug::assert(try_hex("+f").is_none())
+  std::debug::assert(try_hex("ab cd").is_none())
+  std::debug::assert(try_hex("zz").is_none())
+}
+
+!test
+fun test_hex_matches_try_hex() -> Void {
+  let a = hex("deadbeef")
+  let b = try_hex("deadbeef").expect("valid")
+  std::debug::assert(constant_eq(&a, &b))
+  std::debug::assert(a.len() == 4_uz)
+}

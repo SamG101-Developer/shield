@@ -1,0 +1,156 @@
+use shield::core::context::LibCtx
+use shield::core::encoding::hex
+use shield::kem::alg::KemAlg
+use shield::kem::kem::Kem
+use shield::kem::key::KemPrivateKey
+use shield::kem::key::KemPublicKey
+use shield::mem::ct::constant_eq
+use shield::sys::err::OsslErr
+use shield::sys::handles::PKeyKind
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sys::handles::Handle
+use shield::sys::handles::PKeyCtxKind
+use shield::sys::params::ParamBuilder
+
+!package
+fun encapsulate_with_m[A: KemAlg](public_key: &KemPublicKey[A], m: &View[U8]) -> (Vec[U8], SecureVec[U8]) {
+  # ML-KEM encapsulation with its randomness m fixed, through OpenSSL's "ikme"
+  # init param, so the known-answer tests can compare the ciphertext and shared
+  # secret. Test only: the library never fixes m, as a repeated m repeats the
+  # shared secret.
+  # @let public_key: The recipient's public key.
+  # @let m: The 32-byte randomness.
+  # @ret: The ciphertext and the shared secret.
+
+  let mut bld = ParamBuilder::new().expect("param builder")
+  bld.push_octets("ikme\0", &m).expect("ikme")
+  let params = bld.build().expect("params")
+  let ctx = Handle[PKeyCtxKind]::from_pkey(public_key.libctx.get_handle(), &public_key.pkey, public_key.libctx.get_props().view_ref())
+    .expect("pkey ctx")
+  std::debug::assert(crypto::evp_pkey_encapsulate_init(ctx.raw(), params.raw()) == 1_s32)
+
+  let mut ct = Vec[U8]::new_filled(A::ciphertext_len, 0_u8)
+  let mut ss = SecureVec[U8]::new_filled_in(A::secret_len, 0_u8, SecureAlloc)
+  let (c_ct, ct_size) = std::cffi::view_ptr_mut(&mut ct)
+  let (c_ss, ss_size) = std::cffi::view_ptr_mut(&mut ss)
+  let mut ct_len = ct_size
+  let mut ss_len = ss_size
+  std::debug::assert(crypto::evp_pkey_encapsulate(ctx.raw(), c_ct, &mut ct_len, c_ss, &mut ss_len) == 1_s32)
+  std::debug::assert(ct_len == ct_size and ss_len == ss_size)
+  ret (ct, ss)
+}
+
+!package
+fun private_from_dk[A: KemAlg](libctx: &LibCtx, dk: &View[U8]) -> Res[KemPrivateKey[A], OsslErr] {
+  # A private key from its expanded encoding dk, as the vectors give it. The
+  # library only loads keys from their seed, so this is test only. OpenSSL runs
+  # the FIPS 203 7.3 hash check on dk.
+  let (c_name, _) = std::cffi::view_ptr_ref(A::name.view_ref())
+  let (c_prop, _) = std::cffi::view_ptr_ref(libctx.get_props().view_ref())
+  let (c_dk, dk_len) = std::cffi::view_ptr_ref(dk)
+  let pkey = Handle[PKeyKind]::adopt(crypto::evp_pkey_new_raw_private_key_ex(libctx.get_handle().raw(), c_name, c_prop, c_dk, dk_len))?
+  ret Pass(val=KemPrivateKey[A](pkey, libctx=libctx.clone()))
+}
+
+!package
+fun raw_private[A: KemAlg](key: &KemPrivateKey[A], len: USize) -> Vec[U8] {
+  # The key's expanded encoding dk, "len" bytes, to compare with a vector.
+  let mut out = Vec[U8]::new_filled(len, 0_u8)
+  let (c_out, c_size) = std::cffi::view_ptr_mut(&mut out)
+  let mut written = c_size
+  std::debug::assert(crypto::evp_pkey_get_raw_private_key(key.pkey.raw(), c_out, &mut written) == 1_s32)
+  std::debug::assert(written == c_size)
+  ret out
+}
+
+!private
+fun heap() -> Void {
+  SecureAlloc::init(2_uz ** 20_u32, 2_uz ** 5_u32).expect("secure heap")
+}
+
+!package
+fun kem_keygen_kat[A: KemAlg](d_hex: &StrView, z_hex: &StrView, ek_hex: &StrView, dk_hex: &StrView) -> Void {
+  # ML-KEM.KeyGen_internal(d, z): the key from the seed d || z has public key ek
+  # and expanded private key dk, and exports the same seed.
+  let mut seed = hex(&d_hex)
+  seed.append_from_view(&hex(&z_hex))
+  let ek = hex(&ek_hex)
+  let dk = hex(&dk_hex)
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let key = KemPrivateKey[A]::from_seed(&libctx, &seed).expect("from_seed")
+  std::debug::assert(constant_eq(&key.public_key().to_bytes(), &ek))
+  std::debug::assert(constant_eq(&raw_private[A](&key, dk.len()), &dk))
+  let exported = key.seed().expect("seed")
+  std::debug::assert(constant_eq(&exported, &seed))
+  drop(key)
+  drop(exported)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!package
+fun kem_encap_kat[A: KemAlg](ek_hex: &StrView, dk_hex: &StrView, m_hex: &StrView, c_hex: &StrView, k_hex: &StrView) -> Void {
+  # ML-KEM.Encaps_internal(ek, m) gives (c, k), and the matching dk
+  # decapsulates c back to k through the library.
+  let ek = hex(&ek_hex)
+  let dk = hex(&dk_hex)
+  let m = hex(&m_hex)
+  let c = hex(&c_hex)
+  let k = hex(&k_hex)
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let public_key = KemPublicKey[A]::from_bytes(&libctx, &ek).expect("from_bytes")
+  let (got_c, got_k) = encapsulate_with_m[A](&public_key, &m)
+  std::debug::assert(constant_eq(&got_c, &c))
+  std::debug::assert(constant_eq(&got_k, &k))
+  let private_key = private_from_dk[A](&libctx, &dk).expect("dk")
+  let decapsulated = Kem[A]::decapsulate(&private_key, &c).expect("decapsulate")
+  std::debug::assert(constant_eq(&decapsulated, &k))
+  drop(public_key)
+  drop(private_key)
+  drop(got_k)
+  drop(decapsulated)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!package
+fun kem_decap_kat[A: KemAlg](dk_hex: &StrView, c_hex: &StrView, k_hex: &StrView) -> Void {
+  # dk decapsulates c to k; for a modified c, k is the implicit-rejection
+  # secret, so decapsulate still succeeds.
+  let dk = hex(&dk_hex)
+  let c = hex(&c_hex)
+  let k = hex(&k_hex)
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let private_key = private_from_dk[A](&libctx, &dk).expect("dk")
+  let got = Kem[A]::decapsulate(&private_key, &c).expect("decapsulate")
+  std::debug::assert(constant_eq(&got, &k))
+  drop(private_key)
+  drop(got)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!package
+fun kem_ek_check_kat[A: KemAlg](ek_hex: &StrView, valid: Bool) -> Void {
+  # The FIPS 203 7.2 modulus check: from_bytes loads ek exactly when it is valid.
+  let ek = hex(&ek_hex)
+  let libctx = LibCtx::new_default().expect("libctx")
+  std::debug::assert(KemPublicKey[A]::from_bytes(&libctx, &ek).is_pass() == valid)
+}
+
+!package
+fun kem_dk_check_kat[A: KemAlg](dk_hex: &StrView, valid: Bool) -> Void {
+  # The FIPS 203 7.3 hash check: dk loads exactly when it is valid.
+  let dk = hex(&dk_hex)
+  heap()
+  let libctx = LibCtx::new_default().expect("libctx")
+  let loaded = private_from_dk[A](&libctx, &dk)
+  std::debug::assert(loaded.is_pass() == valid)
+  drop(loaded)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
