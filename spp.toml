@@ -1,7 +1,7 @@
 [project]
 name = "shield"
 version = "0.1.0"
-build = "exe"
+build = "lib"
 
 [vcs]
 std = { git = "https://github.com/SamG101-Developer/SPP-STL", branch = "master" }
