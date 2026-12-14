@@ -1,14 +1,14 @@
 !public
-cls SignAlg {
+cls SignAlg { }
+
+sup SignAlg {
   # A signature algorithm, as Signer[A] and its keys use it.
   # @cmp name: The EVP_PKEY and EVP_SIGNATURE algorithm name, carrying its own
   #   "\0".
   # @cmp public_len: The encoded public (verifying) key length, in bytes.
   # @cmp signature_len: The signature length, in bytes.
   # @cmp seed_len: The private key's stored form (the seed) length, in bytes.
-}
 
-sup SignAlg {
   !public cmp name: &StrView = ""
   !public cmp public_len: USize = 0_uz
   !public cmp signature_len: USize = 0_uz
