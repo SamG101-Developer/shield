@@ -1,0 +1,201 @@
+use std::clone::Clone
+use std::ops::drop::Drop
+use std::rc::threading::arc::Arc
+
+use shield::core::err::CryptoErr
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sys::handles::Handle
+use shield::sys::handles::LibCtxKind
+use shield::sys::handles::ProviderKind
+
+!package
+cls LibCtxInner {
+  # The state shared by every clone of a LibCtx: the OpenSSL library context
+  # and the providers loaded into it.
+  # @let providers: The providers loaded into "ctx", kept so they stay loaded.
+  # @let ctx: The OpenSSL library context.
+  # @let fips: Whether the context only allows FIPS-approved implementations.
+
+  !package providers: Vec[Handle[ProviderKind]]
+  !package ctx: Handle[LibCtxKind]
+  !package fips: Bool
+}
+
+sup LibCtxInner ext Drop {
+  fun drop(self) -> Void {
+    # The providers must be released before the library context that owns
+    # them: OSSL_LIB_CTX_free frees every provider in its store, so unloading
+    # one afterwards is a use after free. Field drop order is not guaranteed
+    # (the class layout may reorder fields), so it is done by hand here.
+
+    # Destructure the fields, and drop the providers before the context.
+    let Self(providers, ctx, ..) = self
+    drop(providers)
+    drop(ctx)
+  }
+}
+
+!public
+cls LibCtx {
+  # The library context every key, algorithm and random value comes from. It
+  # is cheap to clone: clones share one OpenSSL context, which is freed when
+  # the last clone is dropped.
+  # @let inner: The shared state.
+
+  !private inner: Arc[LibCtxInner]
+}
+
+sup LibCtx {
+  !public
+  fun new_default() -> Res[Self, CryptoErr] {
+    # A library context holding only the default provider, with no default
+    # property query, so any implementation it offers can be fetched.
+    # @ret: The context, otherwise CryptoErr.
+
+    # Create the OpenSSL library context.
+    let ctx = Handle[LibCtxKind]::new().map_err(CryptoErr::from)?
+
+    # Load the default provider into it, and build the context from both.
+    ret Handle[ProviderKind]::new(&ctx, "default\0".view_ref())
+      .map_err(CryptoErr::from)
+      .map(|default: Handle[ProviderKind] caps ctx| {
+        let mut providers = Vec[Handle[ProviderKind]]::new()
+        providers.append(default)
+        Self::from_parts(providers, ctx, false)
+      })
+  }
+
+  !public
+  fun new_fips(config: &StrView, modules: &StrView) -> Res[Self, CryptoErr] {
+    # A library context holding only the FIPS and base providers, with
+    # "fips=yes" as its default property query, so every fetch through it is a
+    # FIPS-approved implementation (or fails).
+    # @let config: The FIPS config file, carrying its own "\0"; shield's own is
+    #   etc/fips.cnf. It must activate the fips and base providers.
+    # @let modules: The folder holding fips.so, carrying its own "\0"; shield's
+    #   own is etc/ossl-modules. The config's module-mac must be for that file.
+    # @ret: The context, otherwise CryptoErr: the config or module is missing,
+    #   the module's self-test failed, or the config left the default provider
+    #   active.
+
+    # Create the OpenSSL library context, point it at the modules folder, and
+    # load the config, which activates the providers it names (running the
+    # FIPS module's self-test).
+    let ctx = Handle[LibCtxKind]::new().map_err(CryptoErr::from)?
+    ctx.set_default_search_path(modules.view_ref()).map_err(CryptoErr::from)?
+    ctx.load_config(config.view_ref()).map_err(CryptoErr::from)?
+
+    # The FIPS config must not have activated the default provider. Make every
+    # fetch require a FIPS implementation.
+    case ctx.provider_available("default\0".view_ref()) { ret Fail(err=CryptoErr) }
+    ctx.set_default_properties("fips=yes\0".view_ref()).map_err(CryptoErr::from)?
+
+    # Take a handle to the fips provider, then the base provider, and build the
+    # context from them.
+    let fips = Handle[ProviderKind]::new(&ctx, "fips\0".view_ref())
+      .map_err(CryptoErr::from)?
+
+    ret Handle[ProviderKind]::new(&ctx, "base\0".view_ref())
+      .map_err(CryptoErr::from)
+      .map(|base: Handle[ProviderKind] caps fips, ctx| {
+        let mut providers = Vec[Handle[ProviderKind]]::new()
+        providers.append(fips)
+        providers.append(base)
+        Self::from_parts(providers, ctx, true)
+      })
+  }
+
+  !private
+  fun from_parts(
+    providers: Vec[Handle[ProviderKind]], ctx: Handle[LibCtxKind], fips: Bool)
+    -> Self {
+    # Build the context from its parts, behind a shared reference.
+    # @let providers: The providers loaded into "ctx".
+    # @let ctx: The OpenSSL library context.
+    # @let fips: Whether the context is FIPS-only.
+    # @ret: The context.
+
+    ret Self(inner=Arc::new(LibCtxInner(providers, ctx, fips)))
+  }
+
+  !public
+  fun is_fips(&self) -> Bool {
+    # Whether the context only allows FIPS-approved implementations.
+    # @ret: True for a context made by "new_fips".
+
+    ret self.inner.fips
+  }
+
+  !package
+  cor get_handle(&self) -> GenOnce[&Handle[LibCtxKind]] {
+    # The OpenSSL library context, borrowed for the sys layer's calls.
+    # @ret: The borrowed handle.
+
+    gen &self.inner.ctx
+  }
+
+  !public
+  cor get_props(&self) -> GenOnce[&StrView] {
+    # The property query to pass to each fetch: "fips=yes" for a FIPS context,
+    # otherwise empty. Each carries its own "\0".
+    # @ret: The property query.
+
+    gen case self.inner.fips { "fips=yes\0" } else { "\0" }
+  }
+}
+
+sup LibCtx {
+  !public
+  fun fill_random(&self, out: &mut View[U8]) -> Res[Void, CryptoErr] {
+    # Fill "out" from the public DRBG, for values sent in the clear: nonces,
+    # ivs and salts. Secrets must use "fill_secret".
+    # @let out: The buffer to fill, entirely.
+    # @ret: Nothing for success, otherwise CryptoErr.
+
+    ret self.inner.ctx.rand_bytes(&mut out).map_err(CryptoErr::from)
+  }
+
+  !public
+  fun fill_secret(&self, out: &mut SecureVec[U8]) -> Res[Void, CryptoErr] {
+    # Fill "out" from the private DRBG, for secret values: keys and key seeds.
+    # @let out: The secure buffer to fill, entirely (its length, not capacity).
+    # @ret: Nothing for success, otherwise CryptoErr.
+
+    ret self.inner.ctx.rand_priv_bytes(&mut out).map_err(CryptoErr::from)
+  }
+
+  !public
+  fun random_bytes(&self, len: USize) -> Res[Vec[U8], CryptoErr] {
+    # "len" new bytes from the public DRBG, as "fill_random".
+    # @let len: The number of bytes.
+    # @ret: The bytes, otherwise CryptoErr.
+
+    # Create a zeroed buffer of the length, and fill it.
+    let mut out = Vec[U8]::new_filled(len, 0_u8)
+    self.fill_random(&mut out)?
+    ret Pass(val=out)
+  }
+
+  !package
+  fun random_secret(&self, len: USize) -> Res[SecureVec[U8], CryptoErr] {
+    # "len" new bytes from the private DRBG, in secure memory, as
+    # "fill_secret".
+    # @let len: The number of bytes.
+    # @ret: The secure bytes, otherwise CryptoErr.
+
+    # Create a zeroed secure buffer of the length, and fill it.
+    let mut out = SecureVec[U8]::new_filled_in(len, 0_u8, SecureAlloc)
+    self.fill_secret(&mut out)?
+    ret Pass(val=out)
+  }
+}
+
+sup LibCtx ext Clone {
+  fun clone(&self) -> Self {
+    # Another reference to the same context, sharing its OpenSSL state.
+    # @ret: The clone.
+
+    ret Self(inner=self.inner.clone())
+  }
+}

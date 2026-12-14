@@ -1,0 +1,38 @@
+!package
+fun hex(text: &StrView) -> Vec[U8] {
+  # Decode hex text that is known to be well formed, such as a literal in the
+  # source, as try_hex does. Aborts on an odd length or a non-hex character, as
+  # malformed text here is a bug in the caller; use try_hex for untrusted input.
+  # @let text: The hex text; may be empty.
+  # @ret: The decoded bytes.
+
+  # Decode with try_hex, aborting if it fails.
+  ret try_hex(&text).expect("hex: odd length or non-hex character")
+}
+
+!package
+fun try_hex(text: &StrView) -> Opt[Vec[U8]] {
+  # Decode hex text, two digits per byte, either case, no prefix ("0x"), sign,
+  # separators or whitespace.
+  # @let text: The hex text; may be empty.
+  # @ret: The decoded bytes, or None if the length is odd or any character is
+  #   not a hex digit.
+
+  # An odd length cannot be whole bytes, so fail early.
+  case text.len() % 2_uz != 0_uz { ret None }
+
+  # Create the output with room for every byte, and the state for the first
+  # (high) digit of the current pair.
+  let mut out = Vec[U8]::new_with_capacity(text.len() / 2_uz)
+  let mut high = 0_u32
+  let mut odd = false
+
+  # Loop through each character, returning None on a non-hex digit. Save the
+  # first digit of each pair, and append the byte on the second.
+  loop byte in text.bytes() {
+    let digit = byte.to_digit(16_u32)?
+    case odd { out.append(U8::from(high * 16_u32 + digit)) } else { high = digit }
+    odd = odd.not
+  }
+  ret Some(val=out)
+}

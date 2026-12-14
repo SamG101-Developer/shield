@@ -1,0 +1,24 @@
+use shield::sys::err::OsslErr
+
+!public
+!zero_type
+cls CryptoErr {
+  # The public error for any failed OpenSSL operation. It carries no detail:
+  # the OsslErr it is made from is dropped when it is converted.
+}
+
+!public
+!zero_type
+cls KeyLenErr {
+  # The error for key bytes of a length the algorithm does not accept.
+}
+
+sup CryptoErr ext From[OsslErr] {
+  fun from(that: OsslErr) -> Self {
+    # Convert an OpenSSL error into the public error, dropping its entries.
+    # @let that: The OpenSSL error.
+    # @ret: The public error.
+
+    ret CryptoErr
+  }
+}
