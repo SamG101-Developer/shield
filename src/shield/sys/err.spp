@@ -8,7 +8,7 @@ use std::ops::drop::Drop
 cls OsslErrEntry {
   # One error popped off openssl's thread-local error queue. `lib` and `reason`
   # are decoded from `code` the way the `ERR_GET_LIB` / `ERR_GET_REASON` inline
-  # functions in err.h do
+  # functions in err.h do.
   # @let code: The error code raised internally inside openssl.
   # @let lib: Lib part decoded from the error code.
   # @let reason: Error reason decoded from the error code.
@@ -30,6 +30,7 @@ sup OsslErrEntry {
     # @let code: The code received from openssl.
     # @ret: The constructed "entry" with all fields set.
 
+    # Decode the lib and reason from the code, and look up their names.
     ret OsslErrEntry(
       code=code,
       lib=err_get_lib(code),
@@ -56,7 +57,8 @@ sup OsslErr {
     # @ret: The `OsslErr` wrapping the entries pulled out of openssl.
 
     # Create an empty entries list and loop through the error code list from
-    # openssl, cosntructing entries and saving them.
+    # openssl, constructing entries and saving them. A code of 0 means the
+    # queue is empty.
     let mut entries = Vec[OsslErrEntry]::new()
     loop true {
       let code = crypto::err_get_error()
@@ -69,7 +71,8 @@ sup OsslErr {
   !package
   fun discard() -> Void {
     # For results that are not errors to the caller (a signature that does not
-    # verify): openssl may still have queued something, so clear it.
+    # verify): openssl may still have queued something, so clear it, keeping
+    # the queue clean for the next failure on this thread.
 
     # Use the openssl error clear ffi hook.
     crypto::err_clear_error()
@@ -78,29 +81,32 @@ sup OsslErr {
 
 !private
 fun err_get_lib(code: U64) -> S32 {
-  # Extract the lib from the code using magic number bit manipulation.
+  # Extract the lib from the code, as the ERR_GET_LIB inline function does.
   # @let code: The error code from openssl.
   # @ret: The extracted lib.
 
-  # ERR_SYSTEM_FLAG is bit 31: errno-style errors all belong to ERR_LIB_SYS.
+  # ERR_SYSTEM_FLAG is bit 31: errno-style errors all belong to ERR_LIB_SYS
+  # (2). Any other keeps the lib in bits 23 to 30.
   ret case (code & 0x80000000_u64) != 0_u64 { 2_s32 } else { S32::from((code >> 23_u32) & 0xff_u64) }
 }
 
 !private
 fun err_get_reason(code: U64) -> S32 {
-  # Extract the reason from the code using magic number bit manipulation.
+  # Extract the reason from the code, as the ERR_GET_REASON inline function
+  # does.
   # @let code: The error code from openssl.
   # @ret: The extracted reason.
 
-  # Extract correct bits.
+  # A system error keeps every bit below ERR_SYSTEM_FLAG as its errno; any
+  # other keeps the low 23 bits (ERR_REASON_MASK).
   ret case (code & 0x80000000_u64) != 0_u64 { S32::from(code & 0x7fffffff_u64) } else { S32::from(code & 0x7fffff_u64) }
 }
 
 !private
 fun c_str_or_empty(raw: CVoidPtr) -> Str {
-  # Convert a C `void*` into a Str safely, creating it using the standard C
-  # conversions and providing an empty string on failure.
-  # @let raw: The raw `void*` string from C.
+  # Convert a C string into a Str safely, providing an empty string if the
+  # pointer is null or the text is not valid UTF-8.
+  # @let raw: The raw `char*` string from C, borrowed.
   # @ret: An owned s++ string.
 
   # Build a `CRefBytePtr` and map it into a s++ `Str`, returning an empty string
@@ -114,9 +120,10 @@ fun c_str_or_empty(raw: CVoidPtr) -> Str {
 fun check_ptr(raw: CVoidPtr) -> Res[CVoidPtr, OsslErr] {
   # Mostly for allocation functions, where null means failure: every *_new,
   # *_fetch, *_dup, get1_*.
-  # @let raw: the raw pointer from openssl in C.
-  # @ret: If the pointer is not nullptr in C (not a None in S++).
+  # @let raw: The raw pointer from openssl in C.
+  # @ret: The pointer if it is not null, otherwise the openssl error.
 
+  # Pass the pointer through if it is not null, otherwise drain the queue.
   ret std::cffi::returned_ptr_ref(raw)
     .map(|c: CRefBytePtr caps raw| raw)
     .pass_or_else(|| OsslErr::drain())
@@ -124,20 +131,24 @@ fun check_ptr(raw: CVoidPtr) -> Res[CVoidPtr, OsslErr] {
 
 !package
 fun check_one(rc: CInt) -> Res[Void, OsslErr] {
-  # For ost init/update/final calls, 1 is success and anything else is failure.
+  # For most init/update/final calls, 1 is success and anything else is
+  # failure.
   # @let rc: The return code from the openssl function in C.
-  # @ret: Either the openssl error (rc != 1), or empty pass.
+  # @ret: Nothing for success (rc == 1), otherwise the openssl error.
 
+  # Pass on 1, otherwise drain the queue.
   ret case rc == 1_s32 { Pass[Void]() } else { Fail(err=OsslErr::drain()) }
 }
 
 !package
 fun check_positive(rc: CInt) -> Res[Void, OsslErr] {
   # >0 is success; 0 and <0 are failure (-2 is "not supported by this key
-  # type"): the EVP_PKEY_* operation calls.
+  # type"): the EVP_PKEY_* operation calls, and calls that return a count or a
+  # length on success.
   # @let rc: The return code from the openssl function in C.
-  # @ret: Either the openssl error (rc <= 0), or empty pass.
+  # @ret: Nothing for success (rc > 0), otherwise the openssl error.
 
+  # Pass on a positive, otherwise drain the queue.
   ret case rc > 0_s32 { Pass[Void]() } else { Fail(err=OsslErr::drain()) }
 }
 
@@ -145,17 +156,19 @@ fun check_positive(rc: CInt) -> Res[Void, OsslErr] {
 fun check_size(n: CSizeT) -> Res[USize, OsslErr] {
   # A size where 0 means failure: EVP_MAC_CTX_get_mac_size and friends.
   # @let n: The incoming size from an openssl function in C.
-  # @ret: Either the openssl error (rc == 0), or empty pass.
+  # @ret: The size if it is not 0, otherwise the openssl error.
 
+  # Fail on 0, otherwise pass the size through.
   ret case n == 0_uz { Fail(err=OsslErr::drain()) } else { Pass(val=n) }
 }
 
 !package
 fun check_int_size(n: CInt) -> Res[USize, OsslErr] {
-  # The same as `check_size`, but with 32-bit integers, not platform-wide size_t
-  # integers: EVP_MD_CTX_get_size_ex.
+  # The same as `check_size`, but for a signed C int rather than a size_t, where
+  # a negative is also failure: EVP_MD_CTX_get_size_ex.
   # @let n: The incoming size from an openssl function in C (int32).
-  # @ret: Either the openssl error (rc == 0), or empty pass.
+  # @ret: The size as a USize if it is positive, otherwise the openssl error.
 
+  # Fail on 0 or a negative, otherwise convert the size.
   ret case n <= 0_s32 { Fail(err=OsslErr::drain()) } else { Pass(val=USize::from(n)) }
 }

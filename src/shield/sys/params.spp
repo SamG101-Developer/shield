@@ -6,8 +6,22 @@ use shield::sys::handles::Handle
 use shield::sys::handles::ParamBldKind
 use shield::sys::handles::ParamsKind
 
+use std::cffi::CInt
 use std::cffi::CRefBytePtr
+use std::cffi::CVoidPtr
 use std::ops::drop::Drop
+
+# ---------- Private FFI ----------
+
+!private
+!ffi(symbol="OSSL_PARAM_BLD_push_int32")
+fun ossl_param_bld_push_int32(bld: CVoidPtr, key: CRefBytePtr, val: CInt) -> CInt {
+  # OSSL_PARAM_BLD_push_int32, which the generated stub does not include.
+  # @let bld: The param builder.
+  # @let key: The param name, kept by pointer.
+  # @let val: The value, copied.
+  # @ret: 1 for success, 0 for failure.
+}
 
 !package
 cls ParamBuilder {
@@ -28,11 +42,10 @@ cls ParamBuilder {
 sup ParamBuilder {
   !package
   fun new() -> Res[Self, OsslErr] {
-    # Create a new param builder using the system layer "param bld" handle, and
-    # a secure vector internally. Can propagate errors from handle failure.
-    # @ret: Either a `ParamBuilder` or an `OsslErr`.
+    # A new, empty builder, with an empty store for the values.
+    # @ret: The builder, otherwise the wrapped ssl error.
 
-    # Use the system param bld handle and a secure vector.
+    # Create the OpenSSL builder and the empty store.
     let bld = Handle[ParamBldKind]::new()?
     let store = Vec[SecureVec[U8]]::new()
     ret Pass(val=Self(bld, store))
@@ -40,10 +53,19 @@ sup ParamBuilder {
 
   !private
   fun stash(&mut self, bytes: &View[U8]) -> CRefBytePtr {
+    # Copy a value into the store, so it lives until build. A "\0" is added
+    # after the copy, so a UTF-8 value is also a valid C string; the length
+    # passed to OpenSSL leaves it out.
+    # @let bytes: The value to copy.
+    # @ret: The pointer to the copy, valid until build.
+
+    # Copy the bytes and a trailing "\0" into a new secure buffer.
     let mut copy = SecureVec[U8]::new_with_capacity_in(bytes.len() + 1_uz, SecureAlloc)
     copy.append_from_view(bytes)
     copy.append(0_u8)
 
+    # Take the pointer before moving the buffer into the store; the move keeps
+    # the heap allocation, so the pointer stays valid.
     let (c_ptr, _) = std::cffi::view_ptr_ref(&copy)
     self.store.append(copy)
     ret c_ptr
@@ -51,6 +73,13 @@ sup ParamBuilder {
 
   !package
   fun push_utf8(&mut self, key: &StrView, val: &View[U8]) -> Res[Void, OsslErr] {
+    # Push a UTF-8 string param, such as HMAC's "digest".
+    # @let key: The param name, a string literal carrying its own "\0".
+    # @let val: The value, without a "\0".
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Get the key pointer and a stored copy of the value. Call the openssl push
+    # function, with a return code check.
     let c_key = key_ptr(key)
     let c_val = self.stash(&val)
     ret check_one(crypto::ossl_param_bld_push_utf8_string(self.bld.raw(), c_key, c_val, val.len()))
@@ -58,6 +87,13 @@ sup ParamBuilder {
 
   !package
   fun push_octets(&mut self, key: &StrView, val: &View[U8]) -> Res[Void, OsslErr] {
+    # Push an octet string param, such as HKDF's "key" or ML-KEM's "seed".
+    # @let key: The param name, a string literal carrying its own "\0".
+    # @let val: The value.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Get the key pointer and a stored copy of the value. Call the openssl push
+    # function, with a return code check.
     let c_key = key_ptr(key)
     let c_val = self.stash(&val)
     ret check_one(crypto::ossl_param_bld_push_octet_string(self.bld.raw(), c_key, c_val, val.len()))
@@ -65,24 +101,51 @@ sup ParamBuilder {
 
   !package
   fun push_size(&mut self, key: &StrView, val: USize) -> Res[Void, OsslErr] {
+    # Push a size_t param, copied by value.
+    # @let key: The param name, a string literal carrying its own "\0".
+    # @let val: The value.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Get the key pointer. Call the openssl push function, with a return code
+    # check.
     let c_key = key_ptr(key)
     ret check_one(crypto::ossl_param_bld_push_size_t(self.bld.raw(), c_key, val))
   }
 
   !package
   fun push_u32(&mut self, key: &StrView, val: U32) -> Res[Void, OsslErr] {
+    # Push an unsigned 32-bit param, copied by value.
+    # @let key: The param name, a string literal carrying its own "\0".
+    # @let val: The value.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Get the key pointer. Call the openssl push function, with a return code
+    # check.
     let c_key = key_ptr(key)
     ret check_one(crypto::ossl_param_bld_push_uint32(self.bld.raw(), c_key, val))
   }
 
   !package
-  fun push_s32(&mut self, key: &StrView, val: U32) -> Res[Void, OsslErr] {
+  fun push_s32(&mut self, key: &StrView, val: S32) -> Res[Void, OsslErr] {
+    # Push a signed 32-bit param, copied by value.
+    # @let key: The param name, a string literal carrying its own "\0".
+    # @let val: The value.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Get the key pointer. Call the openssl push function, with a return code
+    # check.
     let c_key = key_ptr(key)
-    ret check_one(crypto::ossl_param_bld_push_uint32(self.bld.raw(), c_key, val))
+    ret check_one(ossl_param_bld_push_int32(self.bld.raw(), c_key, val))
   }
 
   !package
   fun build(self) -> Res[Handle[ParamsKind], OsslErr] {
+    # Build the params array, consuming the builder. The values are copied into
+    # the array, so the builder and the store are freed when this returns.
+    # @ret: The params, otherwise the wrapped ssl error.
+
+    # Destructure the OpenSSL builder out, and convert it into a params array
+    # with an "adoption" into a handle.
     let Self(bld, ..) = self
     ret Handle[ParamsKind]::adopt(crypto::ossl_param_bld_to_param(bld.raw()))
   }
@@ -94,6 +157,10 @@ fun key_ptr(key: &StrView) -> CRefBytePtr {
   # the key (OSSL_PARAM_BLD stores it, and the built array points at it), so it
   # must be a string literal, carrying its own "\0". The "\0" is checked; that
   # the text is static is not, so this stays private to the builder.
+  # @let key: The param name.
+  # @ret: The pointer to the key.
+
+  # Abort if the key has no "\0", and extract its C representation.
   std::abort::abort_if(key.ends_with("\0").not)
   let (c_key, _) = std::cffi::view_ptr_ref(key.view_ref())
   ret c_key
