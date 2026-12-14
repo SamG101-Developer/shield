@@ -1,0 +1,13 @@
+use shield::core::err::CryptoErr
+
+!public
+!zero_type
+cls KdfParamErr {
+  # The error for an input outside the range shield accepts: a salt, output,
+  # iteration count or memory cost too small (or too large), or a key too short
+  # for the step.
+}
+
+# The error from deriving: an input is out of range, or OpenSSL failed.
+!public
+type DeriveErr = KdfParamErr or CryptoErr

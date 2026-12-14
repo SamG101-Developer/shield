@@ -1,0 +1,21 @@
+use shield::digest::alg::Sha256
+use shield::digest::alg::Sha512
+
+!public
+cls Pbkdf2Alg { }
+
+sup Pbkdf2Alg {
+  # The digests PBKDF2 may be used with, and the fewest iterations shield
+  # accepts for each (OWASP's password storage minimums).
+  # @cmp min_iterations: The smallest iteration count Pbkdf2[D]::derive takes.
+
+  !public cmp min_iterations: U32 = 0_u32
+}
+
+sup Sha256 ext Pbkdf2Alg {
+  !public cmp min_iterations: U32 = 600000_u32
+}
+
+sup Sha512 ext Pbkdf2Alg {
+  !public cmp min_iterations: U32 = 210000_u32
+}

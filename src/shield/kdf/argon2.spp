@@ -1,0 +1,151 @@
+use shield::cipher::alg::AeadAlg
+use shield::cipher::key::SymKey
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::kdf::err::DeriveErr
+use shield::kdf::err::KdfParamErr
+use shield::kdf::kdf::run_kdf
+use shield::mem::types::SecureVec
+use shield::sys::params::ParamBuilder
+
+!public
+cls Argon2Params {
+  # The cost of one Argon2id call. Use one of the RFC 9106 profiles, or custom,
+  # which refuses settings below OWASP's 19 MiB with 2 passes: at least 19 MiB,
+  # and a memory and pass count with at least the same product.
+  # @let memory_kib: The memory cost, in KiB.
+  # @let iterations: The number of passes over the memory.
+  # @let lanes: The degree of parallelism (computed on one thread).
+
+  !package memory_kib: U32
+  !package iterations: U32
+  !package lanes: U32
+}
+
+sup Argon2Params {
+  !public
+  fun rfc9106_first() -> Self {
+    # RFC 9106's first recommended option: 2 GiB, 1 pass, 4 lanes.
+    # @ret: The params.
+
+    ret Self(memory_kib=2097152_u32, iterations=1_u32, lanes=4_u32)
+  }
+
+  !public
+  fun rfc9106_second() -> Self {
+    # RFC 9106's second recommended option, for less memory: 64 MiB, 3 passes,
+    # 4 lanes.
+    # @ret: The params.
+
+    ret Self(memory_kib=65536_u32, iterations=3_u32, lanes=4_u32)
+  }
+
+  !public
+  fun custom(memory_kib: U32, iterations: U32, lanes: U32) -> Res[Self, KdfParamErr] {
+    # Chosen costs, checked against the minimums.
+    # @let memory_kib: At least 19456 (19 MiB), and memory_kib * iterations at
+    #   least 38912.
+    # @let iterations: At least 1.
+    # @let lanes: From 1 to 255; memory_kib must be at least 8 per lane.
+    # @ret: The params, otherwise KdfParamErr.
+
+    # Check the pass and lane counts, then the memory alone and per lane, then
+    # the memory and pass product (in 64 bits, so it cannot overflow).
+    case iterations == 0_u32 or lanes == 0_u32 or lanes > 255_u32 { ret Fail(err=KdfParamErr) }
+    case memory_kib < 19456_u32 or memory_kib < 8_u32 * lanes { ret Fail(err=KdfParamErr) }
+    case U64::from(memory_kib) * U64::from(iterations) < 38912_u64 { ret Fail(err=KdfParamErr) }
+    ret Pass(val=Self(memory_kib, iterations, lanes))
+  }
+}
+
+!public
+!zero_type
+cls Argon2id {
+  # Argon2id (RFC 9106), version 0x13, for keys from passwords. It is memory
+  # hard, so guessing costs memory as well as time. Not in the FIPS provider:
+  # use Pbkdf2 on a FIPS LibCtx.
+}
+
+sup Argon2id {
+  !public
+  fun derive(libctx: &LibCtx, password: &View[U8], salt: &View[U8], params: &Argon2Params, out_len: USize) -> Res[SecureVec[U8], DeriveErr] {
+    # "out_len" bytes from a password.
+    # @let libctx: The library context to fetch Argon2id from.
+    # @let password: The password; any container, as it is only read.
+    # @let salt: A random value unique to this password; at least 16 bytes.
+    # @let params: The cost.
+    # @let out_len: At least 16 bytes.
+    # @ret: The derived bytes, otherwise KdfParamErr or CryptoErr.
+
+    # Derive with no secret or associated data.
+    let empty = Vec[U8]::new()
+    ret Self::derive_with(libctx, password, salt, &empty, &empty, params, out_len)
+  }
+
+  !public
+  fun derive_with(libctx: &LibCtx, password: &View[U8], salt: &View[U8], secret: &View[U8], ad: &View[U8], params: &Argon2Params, out_len: USize) -> Res[SecureVec[U8], DeriveErr] {
+    # As "derive", with Argon2's optional inputs.
+    # @let libctx: The library context to fetch Argon2id from.
+    # @let password: The password; any container, as it is only read.
+    # @let salt: A random value unique to this password; at least 16 bytes.
+    # @let secret: A key kept apart from the stored hashes (a "pepper"); may be
+    #   empty.
+    # @let ad: Associated data bound into the output; may be empty.
+    # @let params: The cost.
+    # @let out_len: At least 16 bytes.
+    # @ret: The derived bytes, otherwise KdfParamErr or CryptoErr.
+
+    # Check the salt and output lengths against shield's minimums, and run
+    # Argon2id.
+    case salt.len() < 16_uz or out_len < 16_uz { ret Fail(err=KdfParamErr) }
+    let out = Self::run(libctx, password, salt, secret, ad, params, out_len)?
+    ret Pass(val=out)
+  }
+
+  !public
+  fun derive_key[A: AeadAlg](libctx: &LibCtx, password: &View[U8], salt: &View[U8], params: &Argon2Params) -> Res[SymKey[A], DeriveErr] {
+    # As "derive", straight into a key for "A", so the bytes never leave secure
+    # memory.
+    # @type A: The AEAD algorithm the key is for.
+    # @let libctx: The library context to fetch Argon2id from.
+    # @let password: The password.
+    # @let salt: A random value unique to this password; at least 16 bytes.
+    # @let params: The cost.
+    # @ret: The key, otherwise as "derive".
+
+    # Derive A::key_len bytes, and wrap them as the key.
+    let bytes = Self::derive(libctx, password, salt, params, A::key_len)?
+    ret Pass(val=SymKey[A](bytes))
+  }
+
+  !package
+  fun run(libctx: &LibCtx, password: &View[U8], salt: &View[U8], secret: &View[U8], ad: &View[U8], params: &Argon2Params, out_len: USize) -> Res[SecureVec[U8], CryptoErr] {
+    # One Argon2id call, without shield's length checks; the known-answer tests
+    # call this directly. One thread computes every lane, which gives the same
+    # output as more threads. The secret and ad are passed only when non-empty.
+    # @let libctx: The library context to fetch Argon2id from.
+    # @let password: The password.
+    # @let salt: The salt.
+    # @let secret: The secret; may be empty.
+    # @let ad: The associated data; may be empty.
+    # @let params: The cost.
+    # @let out_len: How many bytes to derive.
+    # @ret: The derived bytes, otherwise CryptoErr.
+
+    # Push the password and salt, and the secret and ad if there are any.
+    let mut bld = ParamBuilder::new().map_err(CryptoErr::from)?
+    bld.push_octets("pass\0", password).map_err(CryptoErr::from)?
+    bld.push_octets("salt\0", salt).map_err(CryptoErr::from)?
+    case secret.is_empty().not { bld.push_octets("secret\0", secret).map_err(CryptoErr::from)? }
+    case ad.is_empty().not { bld.push_octets("ad\0", ad).map_err(CryptoErr::from)? }
+
+    # Push the costs, one thread, version 0x13 and the output size, and derive.
+    bld.push_u32("memcost\0", params.memory_kib).map_err(CryptoErr::from)?
+    bld.push_u32("iter\0", params.iterations).map_err(CryptoErr::from)?
+    bld.push_u32("lanes\0", params.lanes).map_err(CryptoErr::from)?
+    bld.push_u32("threads\0", 1_u32).map_err(CryptoErr::from)?
+    bld.push_u32("version\0", 0x13_u32).map_err(CryptoErr::from)?
+    bld.push_u32("size\0", U32::from(out_len)).map_err(CryptoErr::from)?
+    ret run_kdf(libctx, "ARGON2ID\0", bld, out_len)
+  }
+}

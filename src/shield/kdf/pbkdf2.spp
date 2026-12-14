@@ -1,0 +1,84 @@
+use shield::cipher::alg::AeadAlg
+use shield::cipher::key::SymKey
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::digest::alg::DigestAlg
+use shield::kdf::alg::Pbkdf2Alg
+use shield::kdf::err::DeriveErr
+use shield::kdf::err::KdfParamErr
+use shield::kdf::kdf::run_kdf
+use shield::mem::types::SecureVec
+use shield::sys::params::ParamBuilder
+
+!public
+!zero_type
+cls Pbkdf2[D: Pbkdf2Alg and DigestAlg] {
+  # PBKDF2 (RFC 8018) over HMAC-D, for keys from passwords where Argon2id is not
+  # allowed (a FIPS LibCtx) or an existing hash must be matched. Prefer
+  # Argon2id otherwise: PBKDF2 is cheap to attack with GPUs.
+  # @type D: The digest HMAC uses.
+}
+
+sup [D: Pbkdf2Alg and DigestAlg] Pbkdf2[D] {
+  !public
+  fun derive(libctx: &LibCtx, password: &View[U8], salt: &View[U8], iterations: U32, out_len: USize) -> Res[SecureVec[U8], DeriveErr] {
+    # "out_len" bytes from a password.
+    # @let libctx: The library context to fetch PBKDF2 from.
+    # @let password: The password; any container, as it is only read.
+    # @let salt: A random value unique to this password; at least 16 bytes.
+    # @let iterations: At least D::min_iterations.
+    # @let out_len: At least 16 bytes.
+    # @ret: The derived bytes, otherwise KdfParamErr or CryptoErr.
+
+    # Check the iteration count, salt and output lengths against shield's
+    # minimums.
+    case iterations < D::min_iterations { ret Fail(err=KdfParamErr) }
+    case salt.len() < 16_uz or out_len < 16_uz { ret Fail(err=KdfParamErr) }
+
+    # Run PBKDF2.
+    let out = Self::run(libctx, password, salt, iterations, out_len)?
+    ret Pass(val=out)
+  }
+
+  !public
+  fun derive_key[A: AeadAlg](libctx: &LibCtx, password: &View[U8], salt: &View[U8], iterations: U32) -> Res[SymKey[A], DeriveErr] {
+    # As "derive", straight into a key for "A", so the bytes never leave secure
+    # memory.
+    # @type A: The AEAD algorithm the key is for.
+    # @let libctx: The library context to fetch PBKDF2 from.
+    # @let password: The password.
+    # @let salt: A random value unique to this password; at least 16 bytes.
+    # @let iterations: At least D::min_iterations.
+    # @ret: The key, otherwise as "derive".
+
+    # Derive A::key_len bytes, and wrap them as the key.
+    let bytes = Self::derive(libctx, password, salt, iterations, A::key_len)?
+    ret Pass(val=SymKey[A](bytes))
+  }
+
+  !package
+  fun run(libctx: &LibCtx, password: &View[U8], salt: &View[U8], iterations: U32, out_len: USize) -> Res[SecureVec[U8], CryptoErr] {
+    # One PBKDF2 call, without shield's checks; the known-answer tests call this
+    # directly. "pkcs5" = 1 also turns off the provider's own SP 800-132
+    # lower-bound checks, which a FIPS provider applies by default.
+    # @let libctx: The library context to fetch PBKDF2 from.
+    # @let password: The password.
+    # @let salt: The salt.
+    # @let iterations: The iteration count.
+    # @let out_len: How many bytes to derive.
+    # @ret: The derived bytes, otherwise CryptoErr.
+
+    # Push the digest's fetch name, without its "\0" (the builder adds one).
+    let mut bld = ParamBuilder::new().map_err(CryptoErr::from)?
+    let name = D::name.view_ref()
+    let bare = name[0_uz to name.len() - 1_uz]
+    bld.push_utf8("digest\0", &bare).map_err(CryptoErr::from)?
+
+    # Push the password, salt, iteration count and the pkcs5 flag, and derive.
+    bld.push_octets("pass\0", password).map_err(CryptoErr::from)?
+    bld.push_octets("salt\0", salt).map_err(CryptoErr::from)?
+    bld.push_u32("iter\0", iterations).map_err(CryptoErr::from)?
+    bld.push_s32("pkcs5\0", 1_s32).map_err(CryptoErr::from)?
+    ret run_kdf(libctx, "PBKDF2\0", bld, out_len)
+  }
+}

@@ -1,0 +1,30 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sys::handles::Handle
+use shield::sys::handles::KdfCtxKind
+use shield::sys::handles::KdfKind
+use shield::sys::params::ParamBuilder
+
+!package
+fun run_kdf(libctx: &LibCtx, name: &StrView, bld: ParamBuilder, out_len: USize) -> Res[SecureVec[U8], CryptoErr] {
+  # Fetch the KDF "name", and derive "out_len" bytes into secure memory with the
+  # params in "bld". Every KDF in shield goes through this.
+  # @let libctx: The context to fetch from, under its property query.
+  # @let name: The EVP_KDF fetch name, carrying its own "\0".
+  # @let bld: The KDF's params.
+  # @let out_len: How many bytes to derive.
+  # @ret: The derived bytes, otherwise CryptoErr.
+
+  # Fetch the KDF, build the params, and create a context for it.
+  let kdf = Handle[KdfKind]::fetch(libctx.get_handle(), name.view_ref(), libctx.get_props().view_ref())
+    .map_err(CryptoErr::from)?
+  let params = bld.build().map_err(CryptoErr::from)?
+  let mut ctx = Handle[KdfCtxKind]::new(&kdf).map_err(CryptoErr::from)?
+
+  # Create a zeroed secure buffer of the output length, and derive into it.
+  let mut out = SecureVec[U8]::new_filled_in(out_len, 0_u8, SecureAlloc)
+  ctx.derive(&mut out, &params).map_err(CryptoErr::from)?
+  ret Pass(val=out)
+}

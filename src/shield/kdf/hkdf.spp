@@ -1,0 +1,135 @@
+use shield::cipher::alg::AeadAlg
+use shield::cipher::key::SymKey
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::digest::alg::DigestAlg
+use shield::kdf::err::DeriveErr
+use shield::kdf::err::KdfParamErr
+use shield::kdf::kdf::run_kdf
+use shield::mac::alg::HmacAlg
+use shield::mem::types::SecureVec
+use shield::sys::params::ParamBuilder
+
+!public
+!zero_type
+cls Hkdf[D: HmacAlg and DigestAlg] {
+  # HKDF (RFC 5869) over HMAC-D, for keys from secrets that already have full
+  # entropy (a key-exchange output, a master key). Not for passwords: use
+  # Argon2id or Pbkdf2 for those.
+  # @type D: The digest HMAC uses.
+}
+
+sup [D: HmacAlg and DigestAlg] Hkdf[D] {
+  !public
+  fun max_out_len() -> USize {
+    # The most HKDF-Expand can produce: 255 blocks of the digest length.
+    # @ret: The maximum output length, in bytes.
+
+    ret 255_uz * D::digest_len
+  }
+
+  !public
+  fun derive(
+    libctx: &LibCtx, ikm: &View[U8], salt: &View[U8], info: &View[U8],
+    out_len: USize) -> Res[SecureVec[U8], DeriveErr] {
+    # HKDF-Extract then HKDF-Expand: "out_len" bytes from the input keying
+    # material, bound to "info".
+    # @let libctx: The library context to fetch HKDF from.
+    # @let ikm: The input keying material; any container, as it is only read.
+    # @let salt: A non-secret random value; may be empty (then HashLen zeros).
+    # @let info: Context that binds the output to its use; may be empty.
+    # @let out_len: From 1 to max_out_len() bytes.
+    # @ret: The output keying material, otherwise KdfParamErr for a bad length
+    #   or CryptoErr.
+
+    # Check the output length, and run both steps.
+    case out_len == 0_uz or out_len > Self::max_out_len() { ret Fail(err=KdfParamErr) }
+    let out = Self::run("EXTRACT_AND_EXPAND\0", libctx, ikm, salt, info, out_len)?
+    ret Pass(val=out)
+  }
+
+  !public
+  fun extract(
+    libctx: &LibCtx, ikm: &View[U8], salt: &View[U8])
+    -> Res[SecureVec[U8], CryptoErr] {
+    # HKDF-Extract alone: a pseudorandom key of the digest length.
+    # @let libctx: The library context to fetch HKDF from.
+    # @let ikm: The input keying material.
+    # @let salt: A non-secret random value; may be empty.
+    # @ret: The PRK, D::digest_len bytes, otherwise CryptoErr.
+
+    # Run the extract step with no info, into exactly the digest length.
+    let empty = Vec[U8]::new()
+    ret Self::run("EXTRACT_ONLY\0", libctx, ikm, salt, &empty, D::digest_len)
+  }
+
+  !public
+  fun expand(
+    libctx: &LibCtx, prk: &View[U8], info: &View[U8], out_len: USize)
+    -> Res[SecureVec[U8], DeriveErr] {
+    # HKDF-Expand alone, from a pseudorandom key (an extract output, or a key
+    # that is already uniformly random).
+    # @let libctx: The library context to fetch HKDF from.
+    # @let prk: The pseudorandom key; at least D::digest_len bytes.
+    # @let info: Context that binds the output to its use; may be empty.
+    # @let out_len: From 1 to max_out_len() bytes.
+    # @ret: The output keying material, otherwise KdfParamErr for a short PRK
+    #   or bad length, or CryptoErr.
+
+    # Check the PRK and output lengths.
+    case prk.len() < D::digest_len { ret Fail(err=KdfParamErr) }
+    case out_len == 0_uz or out_len > Self::max_out_len() { ret Fail(err=KdfParamErr) }
+
+    # Run the expand step with no salt.
+    let empty = Vec[U8]::new()
+    let out = Self::run("EXPAND_ONLY\0", libctx, prk, &empty, info, out_len)?
+    ret Pass(val=out)
+  }
+
+  !public
+  fun derive_key[A: AeadAlg](
+    libctx: &LibCtx, ikm: &View[U8], salt: &View[U8], info: &View[U8])
+    -> Res[SymKey[A], DeriveErr] {
+    # As "derive", straight into a key for "A", so the bytes never leave secure
+    # memory.
+    # @type A: The AEAD algorithm the key is for.
+    # @let libctx: The library context to fetch HKDF from.
+    # @let ikm: The input keying material.
+    # @let salt: A non-secret random value; may be empty.
+    # @let info: Context that binds the output to its use; may be empty.
+    # @ret: The key, otherwise as "derive".
+
+    # Derive A::key_len bytes, and wrap them as the key.
+    let bytes = Self::derive(libctx, ikm, salt, info, A::key_len)?
+    ret Pass(val=SymKey[A](bytes))
+  }
+
+  !private
+  fun run(
+    mode: &StrView, libctx: &LibCtx, key: &View[U8], salt: &View[U8],
+    info: &View[U8], out_len: USize) -> Res[SecureVec[U8], CryptoErr] {
+    # One HKDF call in "mode". All of key, salt and info are always passed; the
+    # mode ignores the ones it does not use.
+    # @let mode: The OpenSSL HKDF mode, carrying its own "\0".
+    # @let libctx: The library context to fetch HKDF from.
+    # @let key: The input keying material, or the PRK for EXPAND_ONLY.
+    # @let salt: The salt; may be empty.
+    # @let info: The info; may be empty.
+    # @let out_len: How many bytes to derive.
+    # @ret: The derived bytes, otherwise CryptoErr.
+
+    # Strip the "\0" from the digest name and mode, as the builder adds one.
+    let mut bld = ParamBuilder::new().map_err(CryptoErr::from)?
+    let name = D::name.view_ref()
+    let bare = name[0_uz to name.len() - 1_uz]
+    let bare_mode = mode[0_uz to mode.len() - 1_uz]
+
+    # Push the digest, mode, key, salt and info, and derive.
+    bld.push_utf8("digest\0", &bare).map_err(CryptoErr::from)?
+    bld.push_utf8("mode\0", bare_mode.view_ref()).map_err(CryptoErr::from)?
+    bld.push_octets("key\0", key).map_err(CryptoErr::from)?
+    bld.push_octets("salt\0", salt).map_err(CryptoErr::from)?
+    bld.push_octets("info\0", info).map_err(CryptoErr::from)?
+    ret run_kdf(libctx, "HKDF\0", bld, out_len)
+  }
+}
