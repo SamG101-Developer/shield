@@ -13,6 +13,37 @@ use std::cffi::CVoidPtr
 use std::clone::Clone
 use std::ops::drop::Drop
 
+# ---------- Private FFI ----------
+
+!private
+!ffi(symbol="EVP_CipherUpdate")
+fun evp_cipherupdate_aad(ctx: CVoidPtr, out: CVoidPtr, outl: &mut CInt, in_: CRefBytePtr, inl: CInt) -> CInt {
+  # A second binding of EVP_CipherUpdate for feeding aad. OpenSSL takes a null
+  # "out" to mean the input is aad, which the shared binding cannot express as
+  # it types "out" as a byte pointer.
+  # @let ctx: The cipher context.
+  # @let out: Always null, marking the input as aad.
+  # @let outl: Receives the number of bytes processed.
+  # @let in_: The aad.
+  # @let inl: The aad length.
+  # @ret: 1 for success, anything else for failure.
+}
+
+!private
+!ffi(symbol="EVP_CIPHER_CTX_ctrl")
+fun evp_cipher_ctx_ctrl_set_tag(ctx: CVoidPtr, type_: CInt, arg: CInt, ptr: CRefBytePtr) -> CInt {
+  # A second binding of EVP_CIPHER_CTX_ctrl for setting the expected tag. The
+  # shared binding types "ptr" as mutable, which a read-only tag cannot pass;
+  # OpenSSL only reads from it for EVP_CTRL_AEAD_SET_TAG.
+  # @let ctx: The cipher context.
+  # @let type_: The control command, EVP_CTRL_AEAD_SET_TAG.
+  # @let arg: The tag length.
+  # @let ptr: The tag.
+  # @ret: 1 for success, anything else for failure.
+}
+
+# ---------- Handle Traits ----------
+
 !package
 cls HandleKind {
   # The master "handle kind" type. This represents some "kind" of handle from
@@ -44,14 +75,15 @@ sup RefCounted {
     # What to run in order to bump the reference count. For example, a lot of
     # openssl ref counting functions are "xxx_up_ref".
     # @let raw: The pointer for the handle to bump the ref count for.
-    # @ret: The new number of references to a handle.
+    # @ret: 1 for success, 0 for failure.
   }
 }
 
 !package
 cls Duplicable {
-  # A handle is duplicable if a function exists that duplicated (not ref-bumps)
-  # the handle. This is commonly seen for the context handles, using "xxx_dup".
+  # A handle kind is duplicable if a function exists that duplicates (not
+  # ref-bumps) the handle. This is commonly seen for the context handles, using
+  # "xxx_dup".
 }
 
 sup Duplicable {
@@ -61,14 +93,14 @@ sup Duplicable {
     # The duplication function that hooks into the "dup" function from openssl.
     # It creates a new handle, copying the state of the old one.
     # @let raw: The handle to copy from.
-    # @ret: The new "copied-into" handle.
+    # @ret: The new "copied-into" handle, or null on failure.
   }
 }
 
 !private
 fun non_negative(n: std::cffi::CInt) -> USize {
   # The non-negative spot check that aborts if a provided value is less than 0,
-  # emforcing checks for openssl.
+  # enforcing checks for openssl.
   # @let n: The integer from C to check.
   # @ret: The USize representation should it be >= 0.
 
@@ -93,9 +125,9 @@ sup [K: HandleKind] Handle[K] {
   !package
   fun adopt(raw: CVoidPtr) -> Res[Self, OsslErr] {
     # Given a pointer from openssl C code, construct a handle with the pointer
-    # inside, checked.
+    # inside, checked. The handle takes ownership, releasing it on drop.
     # @let raw: The raw pointer from C.
-    # @ret: Either a valid handle, or an OsslErr from openssl.
+    # @ret: The handle, otherwise the wrapped ssl error (a null pointer).
 
     # Check the pointer, load it into a handle and return it as a pass. If the
     # pointer check failed, propagate that ossl error out.
@@ -105,7 +137,7 @@ sup [K: HandleKind] Handle[K] {
   !package
   fun raw(&self) -> CVoidPtr {
     # Access to the raw pointer for calling the openssl ffi functions with; they
-    # all need the raw pointer to operate on.
+    # all need the raw pointer to operate on. Ownership stays with the handle.
     # @ret: The raw pointer that this handle wraps.
 
     # Get the pointer.
@@ -115,7 +147,7 @@ sup [K: HandleKind] Handle[K] {
 
 sup [K: HandleKind] Handle[K] ext Drop {
   fun drop(self) -> Void {
-    # For safe and compelte destruction, the drop overload for the handles calls
+    # For safe and complete destruction, the drop overload for the handles calls
     # the "release" function that exists on every handle kind.
 
     let Self(ptr) = self
@@ -143,6 +175,10 @@ sup [K: HandleKind and RefCounted] Handle[K] ext Clone {
 sup [K: HandleKind and Duplicable] Handle[K] {
   !package
   fun dup(&self) -> Res[Self, OsslErr] {
+    # A deep copy of the handle, through the kind's "duplicate" function. Unlike
+    # clone, the copy has its own state, so using one does not affect the other.
+    # @ret: The copied handle, otherwise the wrapped ssl error.
+
     ret Self::adopt(K::duplicate(self.ptr))
   }
 }
@@ -151,10 +187,17 @@ sup [K: HandleKind and Duplicable] Handle[K] {
 
 !package
 !zero_type
-cls ParamsKind { }
+cls ParamsKind {
+  # An OSSL_PARAM array, as built by a param builder: the params passed into
+  # init, derive, keygen and other calls.
+}
 
 sup ParamsKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with OSSL_PARAM_clear_free, which zeroes the values first, as params
+    # can hold secrets such as seeds and keys.
+    # @let raw: The params to free.
+
     crypto::ossl_param_clear_free(raw)
   }
 }
@@ -162,6 +205,10 @@ sup ParamsKind ext HandleKind {
 sup Handle[ParamsKind] {
   !package
   fun new_empty() -> Res[Self, OsslErr] {
+    # An empty params array (only the end marker), for calls that take params
+    # but need none set.
+    # @ret: The params, otherwise the wrapped ssl error.
+
     let bld = Handle[ParamBldKind]::new()?
     ret Self::adopt(crypto::ossl_param_bld_to_param(bld.raw()))
   }
@@ -169,10 +216,15 @@ sup Handle[ParamsKind] {
 
 !package
 !zero_type
-cls ParamBldKind { }
+cls ParamBldKind {
+  # An OSSL_PARAM_BLD, the builder that params arrays are made from.
+}
 
 sup ParamBldKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with OSSL_PARAM_BLD_free.
+    # @let raw: The builder to free.
+
     crypto::ossl_param_bld_free(raw)
   }
 }
@@ -180,6 +232,9 @@ sup ParamBldKind ext HandleKind {
 sup Handle[ParamBldKind] {
   !package
   fun new() -> Res[Self, OsslErr] {
+    # A new, empty param builder.
+    # @ret: The builder, otherwise the wrapped ssl error.
+
     ret Self::adopt(crypto::ossl_param_bld_new())
   }
 }
@@ -188,10 +243,16 @@ sup Handle[ParamBldKind] {
 
 !package
 !zero_type
-cls ProviderKind { }
+cls ProviderKind {
+  # An OSSL_PROVIDER loaded into a library context, such as "default" or "fips".
+}
 
 sup ProviderKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Unload with OSSL_PROVIDER_unload. Its return code is ignored, as there is
+    # nothing to do on a failed unload during cleanup.
+    # @let raw: The provider to unload.
+
     let rc = crypto::ossl_provider_unload(raw)
   }
 }
@@ -199,12 +260,21 @@ sup ProviderKind ext HandleKind {
 sup Handle[ProviderKind] {
   !package
   fun new(libctx: &Handle[LibCtxKind], name: &View[U8]) -> Res[Self, OsslErr] {
+    # Load the provider "name" into the library context.
+    # @let libctx: The library context to load into.
+    # @let name: The provider name, carrying its own "\0".
+    # @ret: The provider, otherwise the wrapped ssl error.
+
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     ret Self::adopt(crypto::ossl_provider_load(libctx.raw(), c_name))
   }
 
   !package
   fun get_name(&self) -> Str {
+    # The provider's name, as OpenSSL reports it. Aborts if OpenSSL returns
+    # null, which it does not for a loaded provider.
+    # @ret: The provider name.
+
     let raw = crypto::ossl_provider_get0_name(self.raw())
     let ptr = std::cffi::returned_ptr_ref(raw)
       .expect("OSSL_PROVIDER_get0_name returned null")
@@ -216,16 +286,25 @@ sup Handle[ProviderKind] {
 
 !package
 !zero_type
-cls MdKind { }
+cls MdKind {
+  # An EVP_MD, a fetched digest algorithm such as "SHA3-256".
+}
 
 sup MdKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_MD_free.
+    # @let raw: The digest algorithm to free.
+
     crypto::evp_md_free(raw)
   }
 }
 
 sup MdKind ext RefCounted {
   fun retain(raw: CVoidPtr) -> S32 {
+    # Bump the ref count with EVP_MD_up_ref.
+    # @let raw: The digest algorithm to retain.
+    # @ret: 1 for success, 0 for failure.
+
     ret crypto::evp_md_up_ref(raw)
   }
 }
@@ -233,6 +312,13 @@ sup MdKind ext RefCounted {
 sup Handle[MdKind] {
   !package
   fun fetch(libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8]) -> Res[Self, OsslErr] {
+    # Fetch a digest algorithm (e.g. "SHA3-256"), for hashing with a digest
+    # context.
+    # @let libctx: The library context to fetch from.
+    # @let name: The algorithm name, carrying its own "\0".
+    # @let props: The property query, carrying its own "\0".
+    # @ret: The algorithm, otherwise the wrapped ssl error.
+
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     ret Self::adopt(crypto::evp_md_fetch(libctx.raw(), c_name, c_prop))
@@ -243,16 +329,25 @@ sup Handle[MdKind] {
 
 !package
 !zero_type
-cls MacKind { }
+cls MacKind {
+  # An EVP_MAC, a fetched MAC algorithm such as "HMAC" or "KMAC256".
+}
 
 sup MacKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_MAC_free.
+    # @let raw: The MAC algorithm to free.
+
     crypto::evp_mac_free(raw)
   }
 }
 
 sup MacKind ext RefCounted {
   fun retain(raw: CVoidPtr) -> S32 {
+    # Bump the ref count with EVP_MAC_up_ref.
+    # @let raw: The MAC algorithm to retain.
+    # @ret: 1 for success, 0 for failure.
+
     ret crypto::evp_mac_up_ref(raw)
   }
 }
@@ -260,6 +355,12 @@ sup MacKind ext RefCounted {
 sup Handle[MacKind] {
   !package
   fun fetch(libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8]) -> Res[Self, OsslErr] {
+    # Fetch a MAC algorithm (e.g. "HMAC"), for use with a MAC context.
+    # @let libctx: The library context to fetch from.
+    # @let name: The algorithm name, carrying its own "\0".
+    # @let props: The property query, carrying its own "\0".
+    # @ret: The algorithm, otherwise the wrapped ssl error.
+
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     ret Self::adopt(crypto::evp_mac_fetch(libctx.raw(), c_name, c_prop))
@@ -270,16 +371,25 @@ sup Handle[MacKind] {
 
 !package
 !zero_type
-cls KdfKind { }
+cls KdfKind {
+  # An EVP_KDF, a fetched key derivation algorithm such as "HKDF".
+}
 
 sup KdfKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_KDF_free.
+    # @let raw: The KDF algorithm to free.
+
     crypto::evp_kdf_free(raw)
   }
 }
 
 sup KdfKind ext RefCounted {
   fun retain(raw: CVoidPtr) -> S32 {
+    # Bump the ref count with EVP_KDF_up_ref.
+    # @let raw: The KDF algorithm to retain.
+    # @ret: 1 for success, 0 for failure.
+
     ret crypto::evp_kdf_up_ref(raw)
   }
 }
@@ -287,6 +397,12 @@ sup KdfKind ext RefCounted {
 sup Handle[KdfKind] {
   !package
   fun fetch(libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8]) -> Res[Self, OsslErr] {
+    # Fetch a KDF algorithm (e.g. "HKDF"), for use with a KDF context.
+    # @let libctx: The library context to fetch from.
+    # @let name: The algorithm name, carrying its own "\0".
+    # @let props: The property query, carrying its own "\0".
+    # @ret: The algorithm, otherwise the wrapped ssl error.
+
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     ret Self::adopt(crypto::evp_kdf_fetch(libctx.raw(), c_name, c_prop))
@@ -297,16 +413,25 @@ sup Handle[KdfKind] {
 
 !package
 !zero_type
-cls CipherKind { }
+cls CipherKind {
+  # An EVP_CIPHER, a fetched symmetric cipher; only supported AEADs are let in.
+}
 
 sup CipherKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_CIPHER_free.
+    # @let raw: The cipher to free.
+
     crypto::evp_cipher_free(raw)
   }
 }
 
 sup CipherKind ext RefCounted {
   fun retain(raw: CVoidPtr) -> S32 {
+    # Bump the ref count with EVP_CIPHER_up_ref.
+    # @let raw: The cipher to retain.
+    # @ret: 1 for success, 0 for failure.
+
     ret crypto::evp_cipher_up_ref(raw)
   }
 }
@@ -321,9 +446,9 @@ sup Handle[CipherKind] {
     # ciphers, which carry the AEAD flag but pad) would break that and overrun
     # the output buffer, so it aborts here rather than at a later call.
     # @let libctx: The library context to fetch from.
-    # @let name: The OpenSSL cipher name, carrying its own "\0".
+    # @let name: The cipher name, carrying its own "\0".
     # @let props: The property query, carrying its own "\0".
-    # @ret: The fetched cipher, otherwise the wrapped ssl error.
+    # @ret: The cipher, otherwise the wrapped ssl error.
 
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
@@ -334,20 +459,30 @@ sup Handle[CipherKind] {
 
   !package
   fun get_key_len(&self) -> USize {
+    # The cipher's key length in bytes. Aborts if OpenSSL reports a negative.
+    # @ret: The key length.
+
     let raw = crypto::evp_cipher_get_key_length(self.raw())
     ret non_negative(raw)
   }
 
   !package
   fun get_iv_len(&self) -> USize {
+    # The cipher's iv (nonce) length in bytes. Aborts if OpenSSL reports a
+    # negative.
+    # @ret: The iv length.
+
     let raw = crypto::evp_cipher_get_iv_length(self.raw())
     ret non_negative(raw)
   }
 
   !private
   fun is_supported_aead(&self) -> Bool {
-    # The AEAD flag alone is not enough, as the CBC-HMAC ciphers set it too, so
-    # the mode must also be one of the four seal and open support.
+    # Whether the cipher is one of the AEADs seal and open support. The AEAD
+    # flag alone is not enough, as the CBC-HMAC ciphers set it too, so the mode
+    # must also be one of the four (ChaCha20-Poly1305 reports the stream mode).
+    # @ret: Whether the cipher is supported.
+
     let flags = crypto::evp_cipher_get_flags(self.raw())
     let is_aead = (flags & U64::from(crypto::evp_ciph_flag_aead_cipher)) != 0_u64
     let mode = crypto::evp_cipher_get_mode(self.raw())
@@ -361,16 +496,25 @@ sup Handle[CipherKind] {
 
 !package
 !zero_type
-cls SignatureKind { }
+cls SignatureKind {
+  # An EVP_SIGNATURE, a fetched signature algorithm such as "ML-DSA-65".
+}
 
 sup SignatureKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_SIGNATURE_free.
+    # @let raw: The signature algorithm to free.
+
     crypto::evp_signature_free(raw)
   }
 }
 
 sup SignatureKind ext RefCounted {
   fun retain(raw: CVoidPtr) -> S32 {
+    # Bump the ref count with EVP_SIGNATURE_up_ref.
+    # @let raw: The signature algorithm to retain.
+    # @ret: 1 for success, 0 for failure.
+
     ret crypto::evp_signature_up_ref(raw)
   }
 }
@@ -379,6 +523,7 @@ sup Handle[SignatureKind] {
   !package
   fun fetch(libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8]) -> Res[Self, OsslErr] {
     # Fetch a signature algorithm (e.g. "ML-DSA-65"), for sign and verify.
+    # @let libctx: The library context to fetch from.
     # @let name: The algorithm name, carrying its own "\0".
     # @let props: The property query, carrying its own "\0".
     # @ret: The algorithm, otherwise the wrapped ssl error.
@@ -393,22 +538,35 @@ sup Handle[SignatureKind] {
 
 !package
 !zero_type
-cls PKeyKind { }
+cls PKeyKind {
+  # An EVP_PKEY, an asymmetric key: a key pair, or a public key alone.
+}
 
 sup PKeyKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_PKEY_free, which also clears the private part.
+    # @let raw: The key to free.
+
     crypto::evp_pkey_free(raw)
   }
 }
 
 sup PKeyKind ext RefCounted {
   fun retain(raw: CVoidPtr) -> S32 {
+    # Bump the ref count with EVP_PKEY_up_ref.
+    # @let raw: The key to retain.
+    # @ret: 1 for success, 0 for failure.
+
     ret crypto::evp_pkey_up_ref(raw)
   }
 }
 
 sup PKeyKind ext Duplicable {
   fun duplicate(raw: CVoidPtr) -> CVoidPtr {
+    # Copy with EVP_PKEY_dup.
+    # @let raw: The key to copy.
+    # @ret: The copy, or null on failure.
+
     ret crypto::evp_pkey_dup(raw)
   }
 }
@@ -431,6 +589,9 @@ sup Handle[PKeyKind] {
     # A key pair generated with params set first: for ML-KEM, "seed" (d || z)
     # makes the generation deterministic, which is how a key stored as its seed
     # is loaded back.
+    # @let libctx: The library context to generate in.
+    # @let name: The algorithm name, carrying its own "\0".
+    # @let props: The property query, carrying its own "\0".
     # @let params: The generation params.
     # @ret: The key pair, otherwise the wrapped ssl error.
 
@@ -442,6 +603,11 @@ sup Handle[PKeyKind] {
   !private
   fun keygen_ctx(libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8]) -> Res[Handle[PKeyCtxKind], OsslErr] {
     # A context for the algorithm "name", initialised for key generation.
+    # @let libctx: The library context to generate in.
+    # @let name: The algorithm name, carrying its own "\0".
+    # @let props: The property query, carrying its own "\0".
+    # @ret: The context, otherwise the wrapped ssl error.
+
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     let ctx = Handle[PKeyCtxKind]::adopt(crypto::evp_pkey_ctx_new_from_name(libctx.raw(), c_name, c_prop))?
@@ -452,6 +618,9 @@ sup Handle[PKeyKind] {
   !private
   fun keygen_run(ctx: &Handle[PKeyCtxKind]) -> Res[Self, OsslErr] {
     # Generate the key pair from an initialised context.
+    # @let ctx: The context, initialised for key generation.
+    # @ret: The key pair, otherwise the wrapped ssl error.
+
     let mut raw = std::cffi::null_ptr()
     check_positive(crypto::evp_pkey_generate(ctx.raw(), &mut raw))?
     ret Self::adopt(raw)
@@ -462,6 +631,9 @@ sup Handle[PKeyKind] {
     # A public key of the algorithm "name" from its raw encoding (for ML-KEM,
     # the encapsulation key ek). OpenSSL checks the length and, for ML-KEM, the
     # FIPS 203 modulus check on ek.
+    # @let libctx: The library context to create the key in.
+    # @let name: The algorithm name, carrying its own "\0".
+    # @let props: The property query, carrying its own "\0".
     # @let public: The raw public key.
     # @ret: The key, otherwise the wrapped ssl error.
 
@@ -473,7 +645,8 @@ sup Handle[PKeyKind] {
 
   !package
   fun get_raw_public(&self, out: &mut View[U8]) -> Res[Void, OsslErr] {
-    # The raw public key, into a buffer of exactly its length.
+    # The raw public key, into a buffer of exactly its length. Aborts if OpenSSL
+    # writes fewer bytes than the buffer holds.
     # @let out: The output; its length must be the algorithm's public key size.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
@@ -487,7 +660,8 @@ sup Handle[PKeyKind] {
   !package
   fun get_secret_param(&self, name: &View[U8], out: &mut SecureVec[U8]) -> Res[Void, OsslErr] {
     # A secret octet-string param of the key, such as ML-KEM's "seed", into
-    # secure memory of exactly its length.
+    # secure memory of exactly its length. Aborts if OpenSSL writes a different
+    # length.
     # @let name: The param name, carrying its own "\0".
     # @let out: The secure output; its length must be the param's size.
     # @ret: Nothing for success, otherwise the wrapped ssl error (for ML-KEM,
@@ -503,7 +677,10 @@ sup Handle[PKeyKind] {
 
   !package
   fun is_a(&self, name: &View[U8]) -> Bool {
-    # Whether the key is of the algorithm "name" (which carries its own "\0").
+    # Whether the key is of the algorithm "name".
+    # @let name: The algorithm name, carrying its own "\0".
+    # @ret: Whether the key matches.
+
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     ret crypto::evp_pkey_is_a(self.raw(), c_name) == 1_s32
   }
@@ -513,10 +690,16 @@ sup Handle[PKeyKind] {
 
 !package
 !zero_type
-cls LibCtxKind { }
+cls LibCtxKind {
+  # An OSSL_LIB_CTX, the library context that every fetch, key and DRBG belongs
+  # to, with its own providers and config.
+}
 
 sup LibCtxKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with OSSL_LIB_CTX_free.
+    # @let raw: The library context to free.
+
     crypto::ossl_lib_ctx_free(raw)
   }
 }
@@ -524,6 +707,9 @@ sup LibCtxKind ext HandleKind {
 sup Handle[LibCtxKind] {
   !package
   fun new() -> Res[Self, OsslErr] {
+    # A new library context, with no config loaded.
+    # @ret: The context, otherwise the wrapped ssl error.
+
     ret Self::adopt(crypto::ossl_lib_ctx_new())
   }
 
@@ -555,6 +741,11 @@ sup Handle[LibCtxKind] {
 
   !package
   fun load_config(&self, config_file: &View[U8]) -> Res[Void, OsslErr] {
+    # Load an OpenSSL config file into the context, which also loads the
+    # providers it names.
+    # @let config_file: The path to the config file, carrying its own "\0".
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, _) = std::cffi::view_ptr_ref(config_file)
     ret check_one(crypto::ossl_lib_ctx_load_config(self.raw(), c_data))
   }
@@ -564,18 +755,30 @@ sup Handle[LibCtxKind] {
     # Where providers are loaded from, in place of the compiled-in MODULESDIR.
     # Must come before load_config, which loads the providers it names.
     # @let path: The folder holding the provider modules, carrying its own "\0".
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, _) = std::cffi::view_ptr_ref(path)
     ret check_one(crypto::ossl_provider_set_default_search_path(self.raw(), c_data))
   }
 
   !package
   fun provider_available(&self, provider: &View[U8]) -> Bool {
+    # Whether the provider "provider" is loaded, or could be loaded, in the
+    # context.
+    # @let provider: The provider name, carrying its own "\0".
+    # @ret: Whether the provider is available.
+
     let (c_data, _) = std::cffi::view_ptr_ref(provider)
     ret crypto::ossl_provider_available(self.raw(), c_data) != 0
   }
 
   !package
   fun set_default_properties(&self, props: &View[U8]) -> Res[Void, OsslErr] {
+    # Set the property query used for every fetch in the context, merged with
+    # the query each fetch passes (e.g. "fips=yes").
+    # @let props: The property query, carrying its own "\0".
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, _) = std::cffi::view_ptr_ref(props)
     ret check_one(crypto::evp_set_default_properties(self.raw(), c_data))
   }
@@ -586,6 +789,8 @@ fun rand_strength() -> CUInt {
   # The security strength, in bits, requested from the DRBG. The default DRBG is
   # CTR-DRBG with AES-256, so 256 always succeeds; OpenSSL fails the call
   # instead of returning weaker output if a DRBG cannot meet it.
+  # @ret: The requested strength in bits.
+
   ret 256_u32
 }
 
@@ -593,16 +798,26 @@ fun rand_strength() -> CUInt {
 
 !package
 !zero_type
-cls MdCtxKind { }
+cls MdCtxKind {
+  # An EVP_MD_CTX, the state of one digest computation.
+}
 
 sup MdCtxKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_MD_CTX_free, which also clears the state.
+    # @let raw: The digest context to free.
+
     crypto::evp_md_ctx_free(raw)
   }
 }
 
 sup MdCtxKind ext Duplicable {
   fun duplicate(raw: CVoidPtr) -> CVoidPtr {
+    # Copy with EVP_MD_CTX_dup, so a digest so far can be finished in a copy
+    # while the original carries on.
+    # @let raw: The digest context to copy.
+    # @ret: The copy, or null on failure.
+
     ret crypto::evp_md_ctx_dup(raw)
   }
 }
@@ -610,23 +825,39 @@ sup MdCtxKind ext Duplicable {
 sup Handle[MdCtxKind] {
   !package
   fun new() -> Res[Self, OsslErr] {
+    # A new, uninitialised digest context; "init" must be called before use.
+    # @ret: The context, otherwise the wrapped ssl error.
+
     ret Self::adopt(crypto::evp_md_ctx_new())
   }
 
   !package
   fun init(&mut self, md: &Handle[MdKind]) -> Res[Void, OsslErr] {
+    # Initialise (or reset) the context for a new digest with "md".
+    # @let md: The fetched digest algorithm.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let rc = crypto::evp_digestinit_ex2(self.raw(), md.raw(), std::cffi::null_ptr())
     ret check_one(rc)
   }
 
   !package
   fun update(&mut self, data: &View[U8]) -> Res[Void, OsslErr] {
+    # Feed "data" into the digest; may be called any number of times.
+    # @let data: The data to hash; may be empty.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, c_size) = std::cffi::view_ptr_ref(data)
     ret check_one(crypto::evp_digestupdate(self.raw(), c_data, c_size))
   }
 
   !package
   fun finish(&mut self, out: &mut View[U8]) -> Res[Void, OsslErr] {
+    # Write the digest into "out". Aborts if "out" is not exactly the digest's
+    # size.
+    # @let out: The digest output, exactly the algorithm's digest size.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let size = check_int_size(crypto::evp_md_ctx_get_size_ex(self.raw()))?
     std::abort::abort_if(out.len() != size)
     ret self.finish_sized(out)
@@ -634,6 +865,11 @@ sup Handle[MdCtxKind] {
 
   !private
   fun finish_sized(&mut self, out: &mut View[U8]) -> Res[Void, OsslErr] {
+    # Write the digest into "out", once its length has been checked. Aborts if
+    # OpenSSL writes a different length.
+    # @let out: The digest output, exactly the algorithm's digest size.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
     let mut written = 0_u32
     check_one(crypto::evp_digestfinal_ex(self.raw(), c_data, &mut written))?
@@ -646,16 +882,26 @@ sup Handle[MdCtxKind] {
 
 !package
 !zero_type
-cls MacCtxKind { }
+cls MacCtxKind {
+  # An EVP_MAC_CTX, the state of one MAC computation, holding its key.
+}
 
 sup MacCtxKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_MAC_CTX_free, which also clears the key and state.
+    # @let raw: The MAC context to free.
+
     crypto::evp_mac_ctx_free(raw)
   }
 }
 
 sup MacCtxKind ext Duplicable {
   fun duplicate(raw: CVoidPtr) -> CVoidPtr {
+    # Copy with EVP_MAC_CTX_dup, so a keyed context can be reused for several
+    # messages without rekeying.
+    # @let raw: The MAC context to copy.
+    # @ret: The copy, or null on failure.
+
     ret crypto::evp_mac_ctx_dup(raw)
   }
 }
@@ -663,11 +909,20 @@ sup MacCtxKind ext Duplicable {
 sup Handle[MacCtxKind] {
   !package
   fun new(mac: &Handle[MacKind]) -> Res[Self, OsslErr] {
+    # A new MAC context for "mac"; "init" must be called before use.
+    # @let mac: The fetched MAC algorithm.
+    # @ret: The context, otherwise the wrapped ssl error.
+
     ret Self::adopt(crypto::evp_mac_ctx_new(mac.raw()))
   }
 
   !package
   fun init(&mut self, key: &View[U8], params: &Handle[ParamsKind]) -> Res[Void, OsslErr] {
+    # Initialise the context with a key and params (e.g. HMAC's "digest").
+    # @let key: The MAC key.
+    # @let params: The init params.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, c_size) = std::cffi::view_ptr_ref(key)
     let rc = crypto::evp_mac_init(self.raw(), c_data, c_size, params.raw())
     ret check_one(rc)
@@ -675,6 +930,10 @@ sup Handle[MacCtxKind] {
 
   !package
   fun update(&mut self, data: &View[U8]) -> Res[Void, OsslErr] {
+    # Feed "data" into the MAC; may be called any number of times.
+    # @let data: The data to authenticate; may be empty.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, c_size) = std::cffi::view_ptr_ref(data)
     ret check_one(crypto::evp_mac_update(self.raw(), c_data, c_size))
   }
@@ -682,11 +941,17 @@ sup Handle[MacCtxKind] {
   !package
   fun get_mac_size(&self) -> USize {
     # The tag length the context will produce, once initialised.
+    # @ret: The tag length, or 0 if it cannot be determined.
+
     ret crypto::evp_mac_ctx_get_mac_size(self.raw())
   }
 
   !package
   fun finish(&mut self, out: &mut View[U8]) -> Res[Void, OsslErr] {
+    # Write the tag into "out". Aborts if OpenSSL writes a different length.
+    # @let out: The tag output, exactly "get_mac_size" bytes.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
     let mut written = 0_uz
     check_one(crypto::evp_mac_final(self.raw(), c_data, &mut written, c_size))?
@@ -699,16 +964,25 @@ sup Handle[MacCtxKind] {
 
 !package
 !zero_type
-cls KdfCtxKind { }
+cls KdfCtxKind {
+  # An EVP_KDF_CTX, the state of a key derivation, holding its params.
+}
 
 sup KdfCtxKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_KDF_CTX_free, which also clears the state.
+    # @let raw: The KDF context to free.
+
     crypto::evp_kdf_ctx_free(raw)
   }
 }
 
 sup KdfCtxKind ext Duplicable {
   fun duplicate(raw: CVoidPtr) -> CVoidPtr {
+    # Copy with EVP_KDF_CTX_dup.
+    # @let raw: The KDF context to copy.
+    # @ret: The copy, or null on failure.
+
     ret crypto::evp_kdf_ctx_dup(raw)
   }
 }
@@ -716,11 +990,20 @@ sup KdfCtxKind ext Duplicable {
 sup Handle[KdfCtxKind] {
   !package
   fun new(kdf: &Handle[KdfKind]) -> Res[Self, OsslErr] {
+    # A new KDF context for "kdf".
+    # @let kdf: The fetched KDF algorithm.
+    # @ret: The context, otherwise the wrapped ssl error.
+
     ret Self::adopt(crypto::evp_kdf_ctx_new(kdf.raw()))
   }
 
   !package
   fun derive(&mut self, out: &mut View[U8], params: &Handle[ParamsKind]) -> Res[Void, OsslErr] {
+    # Set "params" (e.g. HKDF's "key", "salt" and "info") and derive into "out".
+    # @let out: The output, filled entirely; its length is the derived length.
+    # @let params: The derivation params.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
     ret check_one(crypto::evp_kdf_derive(self.raw(), c_data, c_size, params.raw()))
   }
@@ -730,21 +1013,18 @@ sup Handle[KdfCtxKind] {
 
 !package
 !zero_type
-cls CipherCtxKind { }
+cls CipherCtxKind {
+  # An EVP_CIPHER_CTX, the state of one AEAD seal or open.
+}
 
 sup CipherCtxKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_CIPHER_CTX_free, which also clears the key and state.
+    # @let raw: The cipher context to free.
+
     crypto::evp_cipher_ctx_free(raw)
   }
 }
-
-!private
-!ffi(symbol="EVP_CipherUpdate")
-fun evp_cipherupdate_aad(ctx: CVoidPtr, out: CVoidPtr, outl: &mut CInt, in_: CRefBytePtr, inl: CInt) -> CInt { }
-
-!private
-!ffi(symbol="EVP_CIPHER_CTX_ctrl")
-fun evp_cipher_ctx_ctrl_set_tag(ctx: CVoidPtr, type_: CInt, arg: CInt, ptr: CRefBytePtr) -> CInt { }
 
 sup Handle[CipherCtxKind] {
   !package
@@ -768,7 +1048,7 @@ sup Handle[CipherCtxKind] {
     # @let aad: Additional data, authenticated but not encrypted; may be empty.
     # @let pt: The plaintext; may be empty.
     # @let ct: The ciphertext output, exactly as long as "pt".
-    # @let tag: The tag output, exactly TAG_LEN bytes.
+    # @let tag: The tag output, exactly "tag_len" bytes.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
     # Run pre-openssl length checks, ensuring the ciphertext buffer is the same
@@ -797,8 +1077,8 @@ sup Handle[CipherCtxKind] {
     # @let key: The key, exactly the cipher's key length.
     # @let nonce: The nonce, exactly the cipher's iv length.
     # @let aad: Additional data, which must match what was sealed.
-    # @let ct: The ciphertext.
-    # @let tag: The tag received with the ciphertext, exactly TAG_LEN bytes.
+    # @let ct: The ciphertext; may be empty.
+    # @let tag: The tag received with the ciphertext, exactly "tag_len" bytes.
     # @let pt: The plaintext output, exactly as long as "ct".
     # @ret: Nothing if the message verified, otherwise the wrapped ssl error.
 
@@ -819,11 +1099,11 @@ sup Handle[CipherCtxKind] {
     # the cipher, not these views, so a short view would be over-read: the
     # checks are what make the call memory-safe. No params are needed, so a null
     # params array is passed instead of an empty one.
-    # @let cipher: The cipher spec under a "cipher kind" handle.
-    # @let key: The symmetric cipher key.
-    # @let nonce: The nonce (initialization vector) for the cipher.
-    # @let enc: If this is an ecryption or decryption context.
-    # @ret: Either nothing for a pass, otherwise the `OsslErr`.
+    # @let cipher: The fetched AEAD cipher.
+    # @let key: The key, exactly the cipher's key length.
+    # @let nonce: The nonce, exactly the cipher's iv length.
+    # @let enc: 1 to encrypt, 0 to decrypt.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
 
     # Run pre-openssl length checks, ensuring the key and nonces are the
     # matching lengths of the cipher's specification.
@@ -835,8 +1115,7 @@ sup Handle[CipherCtxKind] {
     let (c_n, _) = std::cffi::view_ptr_ref(nonce)
 
     # Call the openssl cipher context init function for this handle, sending in
-    # the mutable ciphertext and immutable key and nonce bytes. Follow with a
-    # return code check.
+    # the cipher, key, nonce and direction. Follow with a return code check.
     ret check_one(crypto::evp_cipherinit_ex2(
       self.raw(), cipher.raw(), c_k, c_n, enc, std::cffi::null_ptr()))
   }
@@ -844,25 +1123,25 @@ sup Handle[CipherCtxKind] {
   !private
   fun feed_aad(
     &mut self, aad: &View[U8]) -> Res[Void, OsslErr] {
-    # Feed any "aad" into the cipher engine. It can be empty. This is used for
-    # the authentication part of the AEAD cipher.
-    # @let aad: The additional authentication data.
-    # @ret: Nothing for a pass, otherwise an `OsslErr`.
+    # Feed any "aad" into the cipher engine, authenticated but not encrypted.
+    # Empty aad is skipped, as there is nothing to feed.
+    # @let aad: The additional authenticated data; may be empty.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
 
     # If the "aad" buffer is empty, then return as no work is to be done. There
     # is no point in running the openssl call with no data.
     case aad.is_empty() { ret Pass[Void]() }
 
-    # Run pre-openssl length checks, ensuring the aad length is not greater than
-    # the maximum size the 12 bytes can hold.
+    # Run pre-openssl length checks, ensuring the aad length fits in the CInt
+    # length that EVP_CipherUpdate takes.
     std::abort::abort_if(aad.len() > 0x7fffffff_uz)
 
     # Extract C representation for the aad.
     let (c_a, c_a_len) = std::cffi::view_ptr_ref(aad)
     let mut written = 0_s32
 
-    # Call the openssl cipher update function, sendind in the immutable aad and
-    # the mutable write size. Todo: Assert written size?
+    # Call the openssl cipher update function, sending in the immutable aad and
+    # a null output, which marks the input as aad. Todo: Assert written size?
     ret check_one(evp_cipherupdate_aad(
       self.raw(), std::cffi::null_ptr(), &mut written, c_a, S32::from(c_a_len)))
   }
@@ -870,18 +1149,19 @@ sup Handle[CipherCtxKind] {
   !private
   fun feed_data(
     &mut self, input: &View[U8], out: &mut View[U8]) -> Res[USize, OsslErr] {
-    # Feed any "input" data into the cipher engine. It can be empty. This is the
-    # core of data passing into the cipher context engine.
-    # @let input: The immutable data buffer view to input into the engine.
-    # @let out: The mutable output view that the cipher update writes to.
-    # @ret: The number of bytes fed on pass, otherwise an `OsslErr`
+    # Feed any "input" data into the cipher engine. Empty input is skipped, as
+    # there is nothing to feed. Aborts if OpenSSL reports writing more bytes
+    # than were fed.
+    # @let input: The data to encrypt or decrypt; may be empty.
+    # @let out: The output, at least as long as "input".
+    # @ret: The number of bytes written, otherwise the wrapped ssl error.
 
     # If the "input" buffer is empty, then return as no work is to be done.
     # There is no point in running the openssl call with no data.
     case input.is_empty() { ret Pass(val=0_uz) }
 
-    # Run pre-openssl length checks, ensuring the aad length is not greater than
-    # the maximum size the 12 bytes can hold.
+    # Run pre-openssl length checks, ensuring the input length fits in the CInt
+    # length that EVP_CipherUpdate takes.
     std::abort::abort_if(input.len() > 0x7fffffff_uz)
 
     # Extract C representation for the input buffer, and output buffer.
@@ -900,10 +1180,12 @@ sup Handle[CipherCtxKind] {
 
   !private
   fun end(&mut self, rest: &mut View[U8]) -> Res[Void, OsslErr] {
-    # The finalisation step in openssl, writing the output into the "rest" view,
-    # and doing a final length check to detect any truncation.
-    # @let rest: The mutable view to receive the bytes.
-    # @ret: Nothing on a pass, otherwise the `OsslErr`.
+    # The finalisation step in openssl, writing any remaining output into the
+    # "rest" view. Aborts unless it fills "rest" exactly, so the total output
+    # is exactly the input length. For decryption, this is where the tag is
+    # checked.
+    # @let rest: The part of the output that update did not write.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
 
     # Extract C representation for the output buffer.
     let expected = rest.len()
@@ -920,8 +1202,8 @@ sup Handle[CipherCtxKind] {
   !private
   fun read_tag(&mut self, tag: &mut View[U8]) -> Res[Void, OsslErr] {
     # The tag of a finished encryption, at the full length only.
-    # @let tag: The mutable view to receive the bytes.
-    # @ret: Nothing on a pass, otherwise the `OsslErr`.
+    # @let tag: The tag output, exactly "tag_len" bytes.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
 
     # Extract C representation for the output buffer.
     let (c_t, c_t_len) = std::cffi::view_ptr_mut(tag)
@@ -934,10 +1216,10 @@ sup Handle[CipherCtxKind] {
 
   !private
   fun write_tag(&mut self, tag: &View[U8]) -> Res[Void, OsslErr] {
-    # The expected tag of a decryption, before any data, through the read-only
-    # binding above.
-    # @let tag: The immutable view to send the tag bytes into the context.
-    # @ret: Nothing on a pass, otherwise the `OsslErr`.
+    # The expected tag of a decryption, set before any data, through the
+    # read-only "evp_cipher_ctx_ctrl_set_tag" binding.
+    # @let tag: The expected tag, exactly "tag_len" bytes.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
 
     # Extract C representation for the input buffer.
     let (c_t, c_t_len) = std::cffi::view_ptr_ref(tag)
@@ -953,9 +1235,9 @@ sup Handle[CipherCtxKind] {
 fun tag_len() -> USize {
   # Every supported AEAD uses a full 16-byte tag. It is fixed here rather than
   # read from the context, as ChaCha20-Poly1305's context reports 0.
-  # @ret: The standard tag length.
+  # @ret: The tag length in bytes.
 
-  # All cipherx 16 byte tags.
+  # All supported ciphers use 16-byte tags.
   ret 16_uz
 }
 
@@ -963,16 +1245,26 @@ fun tag_len() -> USize {
 
 !package
 !zero_type
-cls PKeyCtxKind { }
+cls PKeyCtxKind {
+  # An EVP_PKEY_CTX, a key operation (keygen, encapsulate, decapsulate, sign or
+  # verify) bound to a key or algorithm.
+}
 
 sup PKeyCtxKind ext HandleKind {
   fun release(raw: CVoidPtr) -> Void {
+    # Free with EVP_PKEY_CTX_free.
+    # @let raw: The key context to free.
+
     crypto::evp_pkey_ctx_free(raw)
   }
 }
 
 sup PKeyCtxKind ext Duplicable {
   fun duplicate(raw: CVoidPtr) -> CVoidPtr {
+    # Copy with EVP_PKEY_CTX_dup.
+    # @let raw: The key context to copy.
+    # @ret: The copy, or null on failure.
+
     ret crypto::evp_pkey_ctx_dup(raw)
   }
 }
@@ -982,11 +1274,12 @@ sup Handle[PKeyCtxKind] {
   fun from_pkey(
     libctx: &Handle[LibCtxKind], pkey: &Handle[PKeyKind], props: &View[U8])
     -> Res[Self, OsslErr] {
-    # Create the private key context handle from a private key and properties.
-    # @let libctx: The context used for all operations off of this key.
-    # @let pkey: The key itself.
-    # @let props: Openssl properties / configurations.
-    # @ret: Either a successful context handle or an `OsslErr` failure.
+    # A key context for operations with "pkey", which may be a key pair or a
+    # public key alone. Each operation initialises it.
+    # @let libctx: The library context used for all operations with the key.
+    # @let pkey: The key.
+    # @let props: The property query, carrying its own "\0".
+    # @ret: The context, otherwise the wrapped ssl error.
 
     # Extract C representations for the properties. Route into the openssl new
     # context function with an "adoption" into this handle.
@@ -999,9 +1292,9 @@ sup Handle[PKeyCtxKind] {
   fun encapsulate(
     &mut self, ct: &mut View[U8], ss: &mut SecureVec[U8])
     -> Res[Void, OsslErr] {
-    # Encapsulate a shared secret with a context's public key. Both the shared
-    # secret and ciphertext are produced by this function, writing back into the
-    # mutable buffers provided.
+    # Encapsulate a fresh shared secret to the context's public key. Both the
+    # ciphertext and shared secret are written into the buffers provided.
+    # Aborts if OpenSSL writes a different length to either.
     # @let ct: The ciphertext output, exactly the algorithm's ciphertext size.
     # @let ss: The shared secret output, in secure memory, exactly its size.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
@@ -1060,8 +1353,8 @@ sup Handle[PKeyCtxKind] {
   fun sign(
     &mut self, alg: &Handle[SignatureKind], params: &Handle[ParamsKind],
     msg: &View[U8], sig: &mut View[U8]) -> Res[Void, OsslErr] {
-    # Sign a whole message with the context's private key. Check with the verify
-    # function.
+    # Sign a whole message with the context's private key; "verify" checks it.
+    # Aborts if OpenSSL writes a different length.
     # @let alg: The fetched signature algorithm, matching the key.
     # @let params: Init params, such as ML-DSA's "context-string".
     # @let msg: The message.
@@ -1091,8 +1384,8 @@ sup Handle[PKeyCtxKind] {
     &mut self, alg: &Handle[SignatureKind], params: &Handle[ParamsKind],
     msg: &View[U8], sig: &View[U8]) -> Res[Bool, OsslErr] {
     # Verify a signature over a whole message with the context's public key.
-    # Return true/false for a verification match/mismatch, and other errors in
-    # the `OsslErr`. A mismatch is a result, not an error.
+    # A mismatch is a result, not an error: it gives false, and only a genuine
+    # failure gives the wrapped ssl error.
     # @let alg: The fetched signature algorithm, matching the key.
     # @let params: The same init params the signer used.
     # @let msg: The message.
