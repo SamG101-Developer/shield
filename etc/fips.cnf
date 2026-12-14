@@ -1,0 +1,65 @@
+# shield's FIPS configuration, loaded by LibCtx::new_fips into a fresh library
+# context. Everything it needs lives in this folder, so it can move with the
+# project: no ".include" (OpenSSL resolves a relative one against the working
+# directory, not this file), and no module path (new_fips points the provider
+# search path at etc/ossl-modules before loading this).
+#
+# [fips_sect] is copied verbatim from the fipsmodule.cnf that "make install"
+# (openssl fipsinstall) wrote for etc/ossl-modules/fips.so. Its module-mac is a
+# MAC over that exact fips.so: replace both together, never one alone, or the
+# module's self-test fails and it will not load.
+#
+# The fips.so here is built from an OpenSSL development tree, so it is not a
+# validated module; it is for exercising the FIPS code path.
+
+config_diagnostics = 1
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+alg_section = algorithm_sect
+
+[provider_sect]
+fips = fips_sect
+base = base_sect
+
+# The base provider: encoders and decoders only, no algorithms.
+[base_sect]
+activate = 1
+
+[algorithm_sect]
+default_properties = fips=yes
+
+[fips_sect]
+activate = 1
+install-version = 1
+conditional-errors = 1
+security-checks = 1
+module-mac = DA:63:83:BF:3F:38:BB:44:72:E2:DA:9D:3A:99:39:B7:09:19:A7:25:49:24:00:43:22:48:9E:03:53:9F:F2:E7
+tls1-prf-ems-check = 1
+no-short-mac = 1
+drbg-no-trunc-md = 1
+signature-digest-check = 1
+dsa-sign-disabled = 1
+hkdf-digest-check = 1
+tls13-kdf-digest-check = 1
+tls1-prf-digest-check = 1
+sshkdf-digest-check = 1
+sskdf-digest-check = 1
+x963kdf-digest-check = 1
+tdes-encrypt-disabled = 1
+rsa-pkcs15-pad-disabled = 1
+rsa-pss-saltlen-check = 1
+rsa-sign-x931-pad-disabled = 1
+hkdf-key-check = 1
+kbkdf-key-check = 1
+tls13-kdf-key-check = 1
+tls1-prf-key-check = 1
+sshkdf-key-check = 1
+sskdf-key-check = 1
+x963kdf-key-check = 1
+x942kdf-key-check = 1
+pbkdf2-lower-bound-check = 1
+ecdh-cofactor-check = 1
+hmac-key-check = 1
+kmac-key-check = 1
