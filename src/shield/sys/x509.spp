@@ -1,0 +1,540 @@
+use shield::sys::err::check_one
+use shield::sys::err::check_positive
+use shield::sys::err::check_ptr
+use shield::sys::err::OsslErr
+use shield::sys::handles::Handle
+use shield::sys::handles::HandleKind
+use shield::sys::handles::LibCtxKind
+use shield::sys::handles::PKeyKind
+use shield::sys::handles::RefCounted
+
+use std::cffi::CInt
+use std::cffi::CMutBytePtr
+use std::cffi::CRefBytePtr
+use std::cffi::CVoidPtr
+
+# ---------- Private FFI ----------
+
+!private
+!ffi(symbol="d2i_X509")
+fun d2i_x509(a: &mut CVoidPtr, in_: &mut CRefBytePtr, len: S64) -> CVoidPtr {
+  # Parse a DER certificate into the object "a" points at. On failure OpenSSL
+  # frees that object and nulls "a".
+  # @let a: The object to parse into, made by X509_new_ex.
+  # @let in_: The cursor into the DER, advanced past what was parsed.
+  # @let len: The number of DER bytes available.
+  # @ret: The parsed certificate (the same object as "a"), or null on failure.
+}
+
+!private
+!ffi(symbol="i2d_X509")
+fun i2d_x509_len(a: CVoidPtr, out: CVoidPtr) -> CInt {
+  # The length-only form of i2d_X509: a null "out" writes nothing.
+  # @let a: The certificate to encode.
+  # @let out: Always null.
+  # @ret: The DER length, or a negative on failure.
+}
+
+!private
+!ffi(symbol="i2d_X509")
+fun i2d_x509_into(a: CVoidPtr, out: &mut CMutBytePtr) -> CInt {
+  # The writing form of i2d_X509, into a buffer of the length from
+  # "i2d_x509_len".
+  # @let a: The certificate to encode.
+  # @let out: The cursor into the output, advanced past what was written.
+  # @ret: The number of bytes written, or a negative on failure.
+}
+
+!private
+!ffi(symbol="OPENSSL_sk_new_null")
+fun openssl_sk_new_null() -> CVoidPtr {
+  # A new, empty stack with no comparison function.
+  # @ret: The stack, or null on failure.
+}
+
+!private
+!ffi(symbol="OPENSSL_sk_push")
+fun openssl_sk_push(st: CVoidPtr, data: CVoidPtr) -> CInt {
+  # Append "data" to the stack, without copying or taking a reference.
+  # @let st: The stack.
+  # @let data: The element to append.
+  # @ret: The new number of elements, or 0 on failure.
+}
+
+!private
+!ffi(symbol="OPENSSL_sk_free")
+fun openssl_sk_free(st: CVoidPtr) -> Void {
+  # Free the stack itself, but not the elements in it.
+  # @let st: The stack to free.
+}
+
+!private
+!ffi(symbol="X509V3_EXT_nconf")
+fun x509v3_ext_nconf_null(
+  conf: CVoidPtr, ctx: &mut crypto::CV3ExtCtx, name: CRefBytePtr,
+  value: CRefBytePtr) -> CVoidPtr {
+  # X509V3_EXT_nconf with a nullable "conf", which the generated binding types
+  # as non-null. No config is needed for values given in full.
+  # @let conf: Always null.
+  # @let ctx: The extension context, set up by X509V3_set_ctx.
+  # @let name: The extension name, carrying its own "\0".
+  # @let value: The config-syntax value, carrying its own "\0".
+  # @ret: The new extension, or null on failure.
+}
+
+!private
+fun mbstring_utf8() -> CInt {
+  # MBSTRING_UTF8 (asn1.h), a macro the generator does not emit; it equals
+  # MBSTRING_FLAG.
+  # @ret: The MBSTRING_UTF8 value.
+
+  ret 0x1000_s32
+}
+
+# ---------- X509 ----------
+
+!package
+!zero_type
+cls X509Kind {
+  # An X509, a certificate: either parsed from DER, or built up and signed.
+}
+
+sup X509Kind ext HandleKind {
+  fun release(raw: CVoidPtr) -> Void {
+    # Free with X509_free.
+    # @let raw: The certificate to free.
+
+    crypto::x509_free(raw)
+  }
+}
+
+sup X509Kind ext RefCounted {
+  fun retain(raw: CVoidPtr) -> S32 {
+    # Bump the ref count with X509_up_ref.
+    # @let raw: The certificate to retain.
+    # @ret: 1 for success, 0 for failure.
+
+    ret crypto::x509_up_ref(raw)
+  }
+}
+
+sup Handle[X509Kind] {
+  !package
+  fun new(libctx: &Handle[LibCtxKind], props: &View[U8]) -> Res[Self, OsslErr] {
+    # An empty certificate bound to "libctx", for issuing: its signature and any
+    # later verification fetch algorithms from that context.
+    # @let libctx: The library context to bind to.
+    # @let props: The property query, carrying its own "\0".
+    # @ret: The certificate, otherwise the wrapped ssl error.
+
+    let (c_prop, _) = std::cffi::view_ptr_ref(props)
+    ret Self::adopt(crypto::x509_new_ex(libctx.raw(), c_prop))
+  }
+
+  !package
+  fun from_der(
+    libctx: &Handle[LibCtxKind], props: &View[U8], der: &View[U8])
+    -> Res[Self, OsslErr] {
+    # Parse a DER certificate into an object bound to "libctx" (d2i_X509 reusing
+    # one made by X509_new_ex). If parsing fails, OpenSSL frees that object and
+    # nulls the pointer, so it is only handed to a Handle after the call. The
+    # caller checks the input was all consumed (see Certificate::from_der).
+    # @let libctx: The library context to bind to.
+    # @let props: The property query, carrying its own "\0".
+    # @let der: The DER encoding.
+    # @ret: The certificate, otherwise the wrapped ssl error.
+
+    # Create the empty certificate bound to the library context, keeping it as a
+    # raw pointer, as d2i_X509 may free it.
+    let (c_prop, _) = std::cffi::view_ptr_ref(props)
+    let mut obj = check_ptr(crypto::x509_new_ex(libctx.raw(), c_prop))?
+
+    # Extract C representation for the DER, with a cursor for d2i_X509 to
+    # advance.
+    let (c_der, der_len) = std::cffi::view_ptr_ref(der)
+    let mut cursor = c_der
+
+    # Call the openssl parse function into the certificate, then adopt the
+    # pointer (null if parsing failed and openssl freed it). Follow with a
+    # parsed pointer check.
+    let parsed = d2i_x509(&mut obj, &mut cursor, S64::from(der_len))
+    let owned = Self::adopt(obj)
+    check_ptr(parsed)?
+    ret owned
+  }
+
+  !package
+  fun to_der(&self) -> Res[Vec[U8], OsslErr] {
+    # The DER encoding: i2d_X509 once for the length, then into a buffer of it.
+    # Aborts if the second call writes a different length.
+    # @ret: The DER encoding, otherwise the wrapped ssl error.
+
+    # Call the openssl encode function with a null output to get the length.
+    # Follow with a return code check.
+    let len = i2d_x509_len(self.raw(), std::cffi::null_ptr())
+    check_positive(len)?
+
+    # Create the output buffer of that length, and extract its C representation
+    # as a cursor for i2d_X509 to advance.
+    let mut out = Vec[U8]::new_filled(USize::from(len), 0_u8)
+    let (c_out, _) = std::cffi::view_ptr_mut(&mut out)
+    let mut cursor = c_out
+
+    # Call the openssl encode function again, into the buffer. Check the written
+    # byte count matches the length.
+    std::abort::abort_if(i2d_x509_into(self.raw(), &mut cursor) != len)
+    ret Pass(val=out)
+  }
+
+  !package
+  fun get_pubkey(&self) -> Res[Handle[PKeyKind], OsslErr] {
+    # The certificate's public key, as its own reference.
+    # @ret: The public key, otherwise the wrapped ssl error.
+
+    ret Handle[PKeyKind]::adopt(crypto::x509_get_pubkey(self.raw()))
+  }
+
+  !package
+  fun subject_name(&self) -> CVoidPtr {
+    # The subject name, borrowed from the certificate (not to be freed, and
+    # valid only while the certificate is).
+    # @ret: The borrowed X509_NAME.
+
+    ret crypto::x509_get_subject_name(self.raw())
+  }
+
+  !package
+  fun set_v3_basics(
+    &mut self, serial: U64, subject: &Handle[X509NameKind],
+    issuer_name: CVoidPtr, days: S64, pkey: &Handle[PKeyKind])
+    -> Res[Void, OsslErr] {
+    # Version 3, the serial number, the subject and issuer names (both copied),
+    # validity from now to "days" days from now, and the subject's public key.
+    # @let serial: The serial number.
+    # @let subject: The subject name.
+    # @let issuer_name: The issuer's subject name (borrowed), or this
+    #   certificate's own for a self-signed one.
+    # @let days: The validity period, in days from now.
+    # @let pkey: The subject's public key.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Set the version (the value 2 means v3) and the serial number, with return
+    # code checks.
+    check_one(crypto::x509_set_version(
+      self.raw(), S64::from(crypto::x509_version_3)))?
+    check_one(crypto::asn1_integer_set_uint64(
+      crypto::x509_get_serialnumber(self.raw()), serial))?
+
+    # Set the subject and issuer names, which openssl copies, with return code
+    # checks.
+    check_one(crypto::x509_set_subject_name(self.raw(), subject.raw()))?
+    check_one(crypto::x509_set_issuer_name(self.raw(), issuer_name))?
+
+    # Set the validity window, adjusting the not-before and not-after times in
+    # place from now. Follow with pointer checks.
+    check_ptr(crypto::x509_gmtime_adj(
+      crypto::x509_getm_notbefore(self.raw()), 0_s64))?
+    check_ptr(crypto::x509_gmtime_adj(
+      crypto::x509_getm_notafter(self.raw()), days * 86400_s64))?
+
+    # Set the subject's public key, with a return code check.
+    ret check_one(crypto::x509_set_pubkey(self.raw(), pkey.raw()))
+  }
+
+  !package
+  fun add_ext(&mut self, issuer: CVoidPtr, name: &View[U8], value: &View[U8])
+    -> Res[Void, OsslErr] {
+    # Add the extension "name" from its OpenSSL config-syntax "value" (e.g.
+    # "basicConstraints" = "critical,CA:TRUE"). X509_add_ext copies it, so the
+    # one made here is freed.
+    # @let issuer: The issuing certificate (this one if self-signed), for
+    #   authorityKeyIdentifier.
+    # @let name: The extension name, carrying its own "\0".
+    # @let value: Its value, carrying its own "\0"; the caller validates any
+    #   part that came from outside, as commas start new entries.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Create a zeroed extension context, then set it up with the issuer and this
+    # certificate as the subject (no request or crl).
+    let mut ctx = crypto::CV3ExtCtx(
+      flags=0_s32, issuer_cert=std::cffi::null_ptr(), subject_cert=std::cffi::null_ptr(),
+      subject_req=std::cffi::null_ptr(), crl=std::cffi::null_ptr(), db_meth=std::cffi::null_ptr(),
+      db=std::cffi::null_ptr(), issuer_pkey=std::cffi::null_ptr())
+    crypto::x509v3_set_ctx(&mut ctx, issuer, self.raw(), std::cffi::null_ptr(), std::cffi::null_ptr(), 0_s32)
+
+    # Extract C representations for the name and value.
+    let (c_name, _) = std::cffi::view_ptr_ref(name)
+    let (c_value, _) = std::cffi::view_ptr_ref(value)
+
+    # Call the openssl extension function with no config, adopting the result
+    # into a handle so it is freed after being copied in.
+    let extension = Handle[X509ExtKind]::adopt(x509v3_ext_nconf_null(
+      std::cffi::null_ptr(), &mut ctx, c_name, c_value))?
+
+    # Append the extension to the end (-1) of the certificate's list, with a
+    # return code check.
+    ret check_one(crypto::x509_add_ext(self.raw(), extension.raw(), -1_s32))
+  }
+
+  !package
+  fun sign(&mut self, pkey: &Handle[PKeyKind]) -> Res[Void, OsslErr] {
+    # Sign the certificate with the issuer's private key. ML-DSA signs the whole
+    # TBSCertificate, so no digest is given; algorithms are fetched from the
+    # certificate's library context.
+    # @let pkey: The issuer's private key.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    ret check_positive(crypto::x509_sign(
+      self.raw(), pkey.raw(), std::cffi::null_ptr()))
+  }
+}
+
+# ---------- X509_NAME ----------
+
+!package
+!zero_type
+cls X509NameKind {
+  # An X509_NAME, a distinguished name built up attribute by attribute.
+}
+
+sup X509NameKind ext HandleKind {
+  fun release(raw: CVoidPtr) -> Void {
+    # Free with X509_NAME_free.
+    # @let raw: The name to free.
+
+    crypto::x509_name_free(raw)
+  }
+}
+
+sup Handle[X509NameKind] {
+  !package
+  fun new() -> Res[Self, OsslErr] {
+    # A new, empty name.
+    # @ret: The name, otherwise the wrapped ssl error.
+
+    ret Self::adopt(crypto::x509_name_new())
+  }
+
+  !package
+  fun add_utf8(&mut self, field: &View[U8], value: &View[U8])
+    -> Res[Void, OsslErr] {
+    # Append the attribute "field" (e.g. "CN"), as UTF-8. Aborts if "value" is
+    # too long for the CInt length OpenSSL takes.
+    # @let field: The attribute's short name, carrying its own "\0".
+    # @let value: Its value, without a "\0" (the length is passed).
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Extract C representations for the field and value.
+    let (c_field, _) = std::cffi::view_ptr_ref(field)
+    let (c_value, value_len) = std::cffi::view_ptr_ref(value)
+
+    # Run pre-openssl length checks, ensuring the value length fits in the CInt
+    # length that X509_NAME_add_entry_by_txt takes.
+    std::abort::abort_if(value_len > 0x7fffffff_uz)
+
+    # Call the openssl add entry function, appending at the end (-1) as a new
+    # set (0). Follow with a return code check.
+    ret check_one(crypto::x509_name_add_entry_by_txt(
+      self.raw(), c_field, mbstring_utf8(), c_value, CInt::from(value_len),
+      -1_s32, 0_s32))
+  }
+}
+
+# ---------- X509_EXTENSION ----------
+
+!package
+!zero_type
+cls X509ExtKind {
+  # An X509_EXTENSION, held only until it is copied into a certificate.
+}
+
+sup X509ExtKind ext HandleKind {
+  fun release(raw: CVoidPtr) -> Void {
+    # Free with X509_EXTENSION_free.
+    # @let raw: The extension to free.
+
+    crypto::x509_extension_free(raw)
+  }
+}
+
+# ---------- STACK_OF(X509) ----------
+
+!package
+!zero_type
+cls CertStackKind {
+  # A STACK_OF(X509) that borrows its certificates, for passing a set of them
+  # (such as untrusted intermediates) to OpenSSL.
+}
+
+sup CertStackKind ext HandleKind {
+  fun release(raw: CVoidPtr) -> Void {
+    # Free the stack only, with OPENSSL_sk_free; the certificates stay owned by
+    # their Handles.
+    # @let raw: The stack to free.
+
+    openssl_sk_free(raw)
+  }
+}
+
+sup Handle[CertStackKind] {
+  !package
+  fun new() -> Res[Self, OsslErr] {
+    # A new, empty stack.
+    # @ret: The stack, otherwise the wrapped ssl error.
+
+    ret Self::adopt(openssl_sk_new_null())
+  }
+
+  !package
+  fun push(&mut self, cert: &Handle[X509Kind]) -> Res[Void, OsslErr] {
+    # Add "cert" without taking a reference: it must outlive the stack.
+    # @let cert: The certificate to add.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    ret check_positive(openssl_sk_push(self.raw(), cert.raw()))
+  }
+}
+
+# ---------- X509_STORE / X509_STORE_CTX ----------
+
+!package
+!zero_type
+cls X509StoreKind {
+  # An X509_STORE, the set of trust anchors a verification runs against.
+}
+
+sup X509StoreKind ext HandleKind {
+  fun release(raw: CVoidPtr) -> Void {
+    # Free with X509_STORE_free, which drops its references to the anchors.
+    # @let raw: The store to free.
+
+    crypto::x509_store_free(raw)
+  }
+}
+
+sup Handle[X509StoreKind] {
+  !package
+  fun new() -> Res[Self, OsslErr] {
+    # A new, empty store.
+    # @ret: The store, otherwise the wrapped ssl error.
+
+    ret Self::adopt(crypto::x509_store_new())
+  }
+
+  !package
+  fun add_cert(&mut self, cert: &Handle[X509Kind]) -> Res[Void, OsslErr] {
+    # Add a trust anchor; the store takes its own reference.
+    # @let cert: The anchor to add.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    ret check_one(crypto::x509_store_add_cert(self.raw(), cert.raw()))
+  }
+}
+
+!package
+!zero_type
+cls X509StoreCtxKind {
+  # An X509_STORE_CTX, the state of one chain verification.
+}
+
+sup X509StoreCtxKind ext HandleKind {
+  fun release(raw: CVoidPtr) -> Void {
+    # Free with X509_STORE_CTX_free.
+    # @let raw: The verification context to free.
+
+    crypto::x509_store_ctx_free(raw)
+  }
+}
+
+sup Handle[X509StoreCtxKind] {
+  !package
+  fun new(
+    libctx: &Handle[LibCtxKind], props: &View[U8],
+    store: &Handle[X509StoreKind], leaf: &Handle[X509Kind],
+    untrusted: &Handle[CertStackKind]) -> Res[Self, OsslErr] {
+    # A verification of "leaf" against the anchors in "store", with "untrusted"
+    # as candidate intermediates, fetching algorithms from "libctx". Strict
+    # X.509 checks and security level 3 are always on. The store, leaf and stack
+    # are borrowed, so must outlive the context.
+    # @let libctx: The library context to fetch algorithms from.
+    # @let props: The property query, carrying its own "\0".
+    # @let store: The trust anchors.
+    # @let leaf: The certificate to verify.
+    # @let untrusted: The candidate intermediates; may be empty.
+    # @ret: The context, otherwise the wrapped ssl error.
+
+    # Create the context bound to the library context, adopting it into this
+    # handle.
+    let (c_prop, _) = std::cffi::view_ptr_ref(props)
+    let ctx = Self::adopt(crypto::x509_store_ctx_new_ex(libctx.raw(), c_prop))?
+
+    # Initialise it with the store, leaf and intermediates, then turn on the
+    # strict X.509 checks. Follow each with a return code check.
+    check_one(crypto::x509_store_ctx_init(
+      ctx.raw(), store.raw(), leaf.raw(), untrusted.raw()))?
+    check_one(crypto::x509_verify_param_set_flags(
+      ctx.param(), U64::from(crypto::x509_v_flag_x509_strict)))?
+
+    # Security level 3: every key and signature in the chain must offer at
+    # least 128 bits (so no RSA-2048, P-224 or SHA-1 on the way to an anchor).
+    crypto::x509_verify_param_set_auth_level(ctx.param(), 3_s32)
+    ret Pass(val=ctx)
+  }
+
+  !private
+  fun param(&self) -> CVoidPtr {
+    # The context's verification params, borrowed (not to be freed).
+    # @ret: The borrowed X509_VERIFY_PARAM.
+
+    ret crypto::x509_store_ctx_get0_param(self.raw())
+  }
+
+  !package
+  fun set_purpose(&mut self, purpose: CInt) -> Res[Void, OsslErr] {
+    # Require the chain to suit "purpose".
+    # @let purpose: An X509_PURPOSE_* value.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    ret check_one(
+      crypto::x509_verify_param_set_purpose(self.param(), purpose))
+  }
+
+  !package
+  fun set_host(&mut self, host: &View[U8]) -> Res[Void, OsslErr] {
+    # Require the leaf to name "host". The name is copied.
+    # @let host: The host name, without a "\0" (the length is passed).
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Extract C representation for the host. Call the openssl set host function,
+    # which copies it, with a return code check.
+    let (c_host, host_len) = std::cffi::view_ptr_ref(host)
+    ret check_one(
+      crypto::x509_verify_param_set1_host(self.param(), c_host, host_len))
+  }
+
+  !package
+  fun set_time(&mut self, unix_time: S64) -> Void {
+    # Verify as of "unix_time" rather than now.
+    # @let unix_time: The time to verify at, in seconds since the Unix epoch.
+
+    crypto::x509_verify_param_set_time(self.param(), unix_time)
+  }
+
+  !package
+  fun verify(&mut self) -> Res[CInt, OsslErr] {
+    # Run the verification. An invalid chain is a result, not an error: only an
+    # internal failure gives the wrapped ssl error.
+    # @ret: X509_V_OK (0) when the chain is valid, otherwise the X509_V_ERR_*
+    #   reason; or the wrapped ssl error on an internal failure.
+
+    # Call the openssl verify function. A return code < 0 is a genuine openssl
+    # error.
+    let rc = crypto::x509_verify_cert(self.raw())
+    case rc < 0_s32 { ret Fail(err=OsslErr::drain()) }
+
+    # Handle a valid (return code of 1) or invalid (return code of 0) chain:
+    # clear anything queued, and return the reason the context recorded.
+    OsslErr::discard()
+    ret Pass(val=crypto::x509_store_ctx_get_error(self.raw()))
+  }
+}

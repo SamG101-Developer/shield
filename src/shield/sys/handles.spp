@@ -104,6 +104,7 @@ fun non_negative(n: std::cffi::CInt) -> USize {
   # @let n: The integer from C to check.
   # @ret: The USize representation should it be >= 0.
 
+  # Abort on a negative, otherwise convert it into a USize.
   std::abort::abort_if(n < 0)
   ret USize::from(n)
 }
@@ -150,6 +151,7 @@ sup [K: HandleKind] Handle[K] ext Drop {
     # For safe and complete destruction, the drop overload for the handles calls
     # the "release" function that exists on every handle kind.
 
+    # Destructure the pointer out of the handle and release it.
     let Self(ptr) = self
     K::release(ptr)
   }
@@ -209,6 +211,8 @@ sup Handle[ParamsKind] {
     # but need none set.
     # @ret: The params, otherwise the wrapped ssl error.
 
+    # Create an empty builder, and convert it straight into a params array with
+    # an "adoption" into this handle. The builder is freed on drop.
     let bld = Handle[ParamBldKind]::new()?
     ret Self::adopt(crypto::ossl_param_bld_to_param(bld.raw()))
   }
@@ -265,6 +269,8 @@ sup Handle[ProviderKind] {
     # @let name: The provider name, carrying its own "\0".
     # @ret: The provider, otherwise the wrapped ssl error.
 
+    # Extract C representation for the name. Route into the openssl provider
+    # load function with an "adoption" into this handle.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     ret Self::adopt(crypto::ossl_provider_load(libctx.raw(), c_name))
   }
@@ -275,6 +281,8 @@ sup Handle[ProviderKind] {
     # null, which it does not for a loaded provider.
     # @ret: The provider name.
 
+    # Call the openssl get name function, borrowing the name, and abort on a
+    # null. Copy it into an owned string.
     let raw = crypto::ossl_provider_get0_name(self.raw())
     let ptr = std::cffi::returned_ptr_ref(raw)
       .expect("OSSL_PROVIDER_get0_name returned null")
@@ -319,6 +327,8 @@ sup Handle[MdKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: The algorithm, otherwise the wrapped ssl error.
 
+    # Extract C representations for the name and properties. Route into the
+    # openssl fetch function with an "adoption" into this handle.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     ret Self::adopt(crypto::evp_md_fetch(libctx.raw(), c_name, c_prop))
@@ -361,6 +371,8 @@ sup Handle[MacKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: The algorithm, otherwise the wrapped ssl error.
 
+    # Extract C representations for the name and properties. Route into the
+    # openssl fetch function with an "adoption" into this handle.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     ret Self::adopt(crypto::evp_mac_fetch(libctx.raw(), c_name, c_prop))
@@ -403,6 +415,8 @@ sup Handle[KdfKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: The algorithm, otherwise the wrapped ssl error.
 
+    # Extract C representations for the name and properties. Route into the
+    # openssl fetch function with an "adoption" into this handle.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     ret Self::adopt(crypto::evp_kdf_fetch(libctx.raw(), c_name, c_prop))
@@ -450,9 +464,13 @@ sup Handle[CipherKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: The cipher, otherwise the wrapped ssl error.
 
+    # Extract C representations for the name and properties. Route into the
+    # openssl fetch function with an "adoption" into this handle.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     let cipher = Self::adopt(crypto::evp_cipher_fetch(libctx.raw(), c_name, c_prop))?
+
+    # Abort if the cipher is not one of the supported AEADs.
     std::abort::abort_if(cipher.is_supported_aead().not)
     ret Pass(val=cipher)
   }
@@ -462,6 +480,7 @@ sup Handle[CipherKind] {
     # The cipher's key length in bytes. Aborts if OpenSSL reports a negative.
     # @ret: The key length.
 
+    # Get the key length from openssl, and check it is non-negative.
     let raw = crypto::evp_cipher_get_key_length(self.raw())
     ret non_negative(raw)
   }
@@ -472,6 +491,7 @@ sup Handle[CipherKind] {
     # negative.
     # @ret: The iv length.
 
+    # Get the iv length from openssl, and check it is non-negative.
     let raw = crypto::evp_cipher_get_iv_length(self.raw())
     ret non_negative(raw)
   }
@@ -483,8 +503,11 @@ sup Handle[CipherKind] {
     # must also be one of the four (ChaCha20-Poly1305 reports the stream mode).
     # @ret: Whether the cipher is supported.
 
+    # Check the AEAD flag is set in the cipher's flags.
     let flags = crypto::evp_cipher_get_flags(self.raw())
     let is_aead = (flags & U64::from(crypto::evp_ciph_flag_aead_cipher)) != 0_u64
+
+    # Check the mode is one of GCM, OCB, GCM-SIV or stream (ChaCha20-Poly1305).
     let mode = crypto::evp_cipher_get_mode(self.raw())
     let known = mode == crypto::evp_ciph_gcm_mode or mode == crypto::evp_ciph_ocb_mode
       or mode == crypto::evp_ciph_gcm_siv_mode or mode == crypto::evp_ciph_stream_cipher
@@ -528,6 +551,8 @@ sup Handle[SignatureKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: The algorithm, otherwise the wrapped ssl error.
 
+    # Extract C representations for the name and properties. Route into the
+    # openssl fetch function with an "adoption" into this handle.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     ret Self::adopt(crypto::evp_signature_fetch(libctx.raw(), c_name, c_prop))
@@ -580,6 +605,7 @@ sup Handle[PKeyKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: The key pair, otherwise the wrapped ssl error.
 
+    # Create a key generation context, and generate the key pair from it.
     let ctx = Self::keygen_ctx(libctx, name, props)?
     ret Self::keygen_run(&ctx)
   }
@@ -595,8 +621,12 @@ sup Handle[PKeyKind] {
     # @let params: The generation params.
     # @ret: The key pair, otherwise the wrapped ssl error.
 
+    # Create a key generation context, and set the params on it with a return
+    # code check.
     let ctx = Self::keygen_ctx(libctx, name, props)?
     check_positive(crypto::evp_pkey_ctx_set_params(ctx.raw(), params.raw()))?
+
+    # Generate the key pair from the context.
     ret Self::keygen_run(&ctx)
   }
 
@@ -608,9 +638,13 @@ sup Handle[PKeyKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: The context, otherwise the wrapped ssl error.
 
+    # Extract C representations for the name and properties. Route into the
+    # openssl new context function with an "adoption" into a handle.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     let ctx = Handle[PKeyCtxKind]::adopt(crypto::evp_pkey_ctx_new_from_name(libctx.raw(), c_name, c_prop))?
+
+    # Initialise the context for key generation, with a return code check.
     check_positive(crypto::evp_pkey_keygen_init(ctx.raw()))?
     ret Pass(val=ctx)
   }
@@ -621,13 +655,18 @@ sup Handle[PKeyKind] {
     # @let ctx: The context, initialised for key generation.
     # @ret: The key pair, otherwise the wrapped ssl error.
 
+    # Call the openssl generate function, which writes the new key into a null
+    # pointer. Follow with a return code check, and an "adoption" into this
+    # handle.
     let mut raw = std::cffi::null_ptr()
     check_positive(crypto::evp_pkey_generate(ctx.raw(), &mut raw))?
     ret Self::adopt(raw)
   }
 
   !package
-  fun from_raw_public(libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8], public: &View[U8]) -> Res[Self, OsslErr] {
+  fun from_raw_public(
+    libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8],
+    public: &View[U8]) -> Res[Self, OsslErr] {
     # A public key of the algorithm "name" from its raw encoding (for ML-KEM,
     # the encapsulation key ek). OpenSSL checks the length and, for ML-KEM, the
     # FIPS 203 modulus check on ek.
@@ -637,10 +676,15 @@ sup Handle[PKeyKind] {
     # @let public: The raw public key.
     # @ret: The key, otherwise the wrapped ssl error.
 
+    # Extract C representations for the name, properties and public key.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_prop, _) = std::cffi::view_ptr_ref(props)
     let (c_pub, c_len) = std::cffi::view_ptr_ref(public)
-    ret Self::adopt(crypto::evp_pkey_new_raw_public_key_ex(libctx.raw(), c_name, c_prop, c_pub, c_len))
+
+    # Route into the openssl new raw public key function with an "adoption" into
+    # this handle.
+    ret Self::adopt(crypto::evp_pkey_new_raw_public_key_ex(
+      libctx.raw(), c_name, c_prop, c_pub, c_len))
   }
 
   !package
@@ -650,9 +694,15 @@ sup Handle[PKeyKind] {
     # @let out: The output; its length must be the algorithm's public key size.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the output buffer. The written length starts
+    # as the buffer size, which openssl reads as the space available.
     let (c_out, c_size) = std::cffi::view_ptr_mut(out)
     let mut written = c_size
-    check_one(crypto::evp_pkey_get_raw_public_key(self.raw(), c_out, &mut written))?
+
+    # Call the openssl get raw public key function, sending in the mutable
+    # output buffer. Follow with a return code check and a length check.
+    check_one(crypto::evp_pkey_get_raw_public_key(
+      self.raw(), c_out, &mut written))?
     std::abort::abort_if(written != c_size)
     ret Pass[Void]()
   }
@@ -667,10 +717,15 @@ sup Handle[PKeyKind] {
     # @ret: Nothing for success, otherwise the wrapped ssl error (for ML-KEM,
     #   also when the key was loaded without its seed).
 
+    # Extract C representations for the name and the secure output buffer.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     let (c_out, c_size) = std::cffi::view_ptr_mut(out)
     let mut written = 0_uz
-    check_one(crypto::evp_pkey_get_octet_string_param(self.raw(), c_name, c_out, c_size, &mut written))?
+
+    # Call the openssl get octet string param function, sending in the mutable
+    # output buffer. Follow with a return code check and a length check.
+    check_one(crypto::evp_pkey_get_octet_string_param(
+      self.raw(), c_name, c_out, c_size, &mut written))?
     std::abort::abort_if(written != c_size)
     ret Pass[Void]()
   }
@@ -681,6 +736,8 @@ sup Handle[PKeyKind] {
     # @let name: The algorithm name, carrying its own "\0".
     # @ret: Whether the key matches.
 
+    # Extract C representation for the name. Call the openssl is-a function,
+    # where 1 is a match.
     let (c_name, _) = std::cffi::view_ptr_ref(name)
     ret crypto::evp_pkey_is_a(self.raw(), c_name) == 1_s32
   }
@@ -721,6 +778,8 @@ sup Handle[LibCtxKind] {
     # @let out: The buffer to fill, entirely.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the output buffer. Call the openssl public
+    # random function at the full strength, with a return code check.
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
     ret check_one(crypto::rand_bytes_ex(
       self.raw(), c_data, c_size, rand_strength()))
@@ -734,6 +793,8 @@ sup Handle[LibCtxKind] {
     # @let out: The secure buffer to fill, entirely (its length, not capacity).
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the secure output buffer. Call the openssl
+    # private random function at the full strength, with a return code check.
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
     ret check_one(crypto::rand_priv_bytes_ex(
       self.raw(), c_data, c_size, rand_strength()))
@@ -746,8 +807,11 @@ sup Handle[LibCtxKind] {
     # @let config_file: The path to the config file, carrying its own "\0".
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the path. Call the openssl load config
+    # function, with a return code check.
     let (c_data, _) = std::cffi::view_ptr_ref(config_file)
-    ret check_one(crypto::ossl_lib_ctx_load_config(self.raw(), c_data))
+    ret check_one(crypto::ossl_lib_ctx_load_config(
+      self.raw(), c_data))
   }
 
   !package
@@ -757,8 +821,11 @@ sup Handle[LibCtxKind] {
     # @let path: The folder holding the provider modules, carrying its own "\0".
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the path. Call the openssl set search path
+    # function, with a return code check.
     let (c_data, _) = std::cffi::view_ptr_ref(path)
-    ret check_one(crypto::ossl_provider_set_default_search_path(self.raw(), c_data))
+    ret check_one(crypto::ossl_provider_set_default_search_path(
+      self.raw(), c_data))
   }
 
   !package
@@ -768,6 +835,8 @@ sup Handle[LibCtxKind] {
     # @let provider: The provider name, carrying its own "\0".
     # @ret: Whether the provider is available.
 
+    # Extract C representation for the name. Call the openssl provider available
+    # function, where non-zero means available.
     let (c_data, _) = std::cffi::view_ptr_ref(provider)
     ret crypto::ossl_provider_available(self.raw(), c_data) != 0
   }
@@ -779,8 +848,11 @@ sup Handle[LibCtxKind] {
     # @let props: The property query, carrying its own "\0".
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the properties. Call the openssl set default
+    # properties function, with a return code check.
     let (c_data, _) = std::cffi::view_ptr_ref(props)
-    ret check_one(crypto::evp_set_default_properties(self.raw(), c_data))
+    ret check_one(crypto::evp_set_default_properties(
+      self.raw(), c_data))
   }
 }
 
@@ -837,8 +909,10 @@ sup Handle[MdCtxKind] {
     # @let md: The fetched digest algorithm.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
-    let rc = crypto::evp_digestinit_ex2(self.raw(), md.raw(), std::cffi::null_ptr())
-    ret check_one(rc)
+    # Call the openssl digest init function with no params, with a return code
+    # check.
+    ret check_one(crypto::evp_digestinit_ex2(
+      self.raw(), md.raw(), std::cffi::null_ptr()))
   }
 
   !package
@@ -847,8 +921,11 @@ sup Handle[MdCtxKind] {
     # @let data: The data to hash; may be empty.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the data. Call the openssl digest update
+    # function, with a return code check.
     let (c_data, c_size) = std::cffi::view_ptr_ref(data)
-    ret check_one(crypto::evp_digestupdate(self.raw(), c_data, c_size))
+    ret check_one(
+      crypto::evp_digestupdate(self.raw(), c_data, c_size))
   }
 
   !package
@@ -858,8 +935,12 @@ sup Handle[MdCtxKind] {
     # @let out: The digest output, exactly the algorithm's digest size.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Run pre-openssl length checks, ensuring the output buffer is exactly the
+    # digest size the context reports.
     let size = check_int_size(crypto::evp_md_ctx_get_size_ex(self.raw()))?
     std::abort::abort_if(out.len() != size)
+
+    # Write the digest into the checked buffer.
     ret self.finish_sized(out)
   }
 
@@ -870,9 +951,14 @@ sup Handle[MdCtxKind] {
     # @let out: The digest output, exactly the algorithm's digest size.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the output buffer.
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
     let mut written = 0_u32
-    check_one(crypto::evp_digestfinal_ex(self.raw(), c_data, &mut written))?
+
+    # Call the openssl digest final function, sending in the mutable output
+    # buffer. Follow with a return code check and a length check.
+    check_one(crypto::evp_digestfinal_ex(
+      self.raw(), c_data, &mut written))?
     std::abort::abort_if(USize::from(written) != c_size)
     ret Pass[Void]()
   }
@@ -917,15 +1003,19 @@ sup Handle[MacCtxKind] {
   }
 
   !package
-  fun init(&mut self, key: &View[U8], params: &Handle[ParamsKind]) -> Res[Void, OsslErr] {
+  fun init(
+    &mut self, key: &View[U8], params: &Handle[ParamsKind])
+    -> Res[Void, OsslErr] {
     # Initialise the context with a key and params (e.g. HMAC's "digest").
     # @let key: The MAC key.
     # @let params: The init params.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the key. Call the openssl MAC init function
+    # with the key and params, with a return code check.
     let (c_data, c_size) = std::cffi::view_ptr_ref(key)
-    let rc = crypto::evp_mac_init(self.raw(), c_data, c_size, params.raw())
-    ret check_one(rc)
+    ret check_one(crypto::evp_mac_init(
+      self.raw(), c_data, c_size, params.raw()))
   }
 
   !package
@@ -934,8 +1024,11 @@ sup Handle[MacCtxKind] {
     # @let data: The data to authenticate; may be empty.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the data. Call the openssl MAC update
+    # function, with a return code check.
     let (c_data, c_size) = std::cffi::view_ptr_ref(data)
-    ret check_one(crypto::evp_mac_update(self.raw(), c_data, c_size))
+    ret check_one(crypto::evp_mac_update(
+      self.raw(), c_data, c_size))
   }
 
   !package
@@ -952,9 +1045,14 @@ sup Handle[MacCtxKind] {
     # @let out: The tag output, exactly "get_mac_size" bytes.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the output buffer.
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
     let mut written = 0_uz
-    check_one(crypto::evp_mac_final(self.raw(), c_data, &mut written, c_size))?
+
+    # Call the openssl MAC final function, sending in the mutable output buffer.
+    # Follow with a return code check and a length check.
+    check_one(crypto::evp_mac_final(
+      self.raw(), c_data, &mut written, c_size))?
     std::abort::abort_if(written != c_size)
     ret Pass[Void]()
   }
@@ -998,14 +1096,19 @@ sup Handle[KdfCtxKind] {
   }
 
   !package
-  fun derive(&mut self, out: &mut View[U8], params: &Handle[ParamsKind]) -> Res[Void, OsslErr] {
+  fun derive(
+    &mut self, out: &mut View[U8], params: &Handle[ParamsKind])
+    -> Res[Void, OsslErr] {
     # Set "params" (e.g. HKDF's "key", "salt" and "info") and derive into "out".
     # @let out: The output, filled entirely; its length is the derived length.
     # @let params: The derivation params.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
 
+    # Extract C representation for the output buffer. Call the openssl derive
+    # function with the params, with a return code check.
     let (c_data, c_size) = std::cffi::view_ptr_mut(out)
-    ret check_one(crypto::evp_kdf_derive(self.raw(), c_data, c_size, params.raw()))
+    ret check_one(crypto::evp_kdf_derive(
+      self.raw(), c_data, c_size, params.raw()))
   }
 }
 
@@ -1038,7 +1141,8 @@ sup Handle[CipherCtxKind] {
   !package
   fun seal(
     &mut self, cipher: &Handle[CipherKind], key: &View[U8], nonce: &View[U8],
-    aad: &View[U8], pt: &View[U8], ct: &mut View[U8], tag: &mut View[U8]) -> Res[Void, OsslErr] {
+    aad: &View[U8], pt: &View[U8], ct: &mut View[U8], tag: &mut View[U8])
+    -> Res[Void, OsslErr] {
     # Encrypt and authenticate a whole message in one call: init, aad, one
     # update, final, then read the tag. One update is what GCM-SIV requires, and
     # one shot is all the public Aead offers.
@@ -1056,9 +1160,12 @@ sup Handle[CipherCtxKind] {
     std::abort::abort_if(ct.len() != pt.len())
     std::abort::abort_if(tag.len() != tag_len())
 
+    # Initialise for encryption, then feed the aad and the plaintext.
     self.begin(&cipher, &key, &nonce, 1_s32)?
     self.feed_aad(&aad)?
     let written = self.feed_data(&pt, &mut ct)?
+
+    # Finalise into the rest of the ciphertext buffer, and read the tag out.
     self.end(ct[mut written to ct.len()])?
     ret self.read_tag(&mut tag)
   }
@@ -1082,12 +1189,19 @@ sup Handle[CipherCtxKind] {
     # @let pt: The plaintext output, exactly as long as "ct".
     # @ret: Nothing if the message verified, otherwise the wrapped ssl error.
 
+    # Run pre-openssl length checks, ensuring the plaintext buffer is the same
+    # length as the ciphertext buffer, and the tag is the correct length.
     std::abort::abort_if(pt.len() != ct.len())
     std::abort::abort_if(tag.len() != tag_len())
+
+    # Initialise for decryption, set the expected tag, then feed the aad and the
+    # ciphertext.
     self.begin(&cipher, &key, &nonce, 0_s32)?
     self.write_tag(&tag)?
     self.feed_aad(&aad)?
     let written = self.feed_data(&ct, &mut pt)?
+
+    # Finalise into the rest of the plaintext buffer, which checks the tag.
     ret self.end(pt[mut written to pt.len()])
   }
 
@@ -1181,8 +1295,8 @@ sup Handle[CipherCtxKind] {
   !private
   fun end(&mut self, rest: &mut View[U8]) -> Res[Void, OsslErr] {
     # The finalisation step in openssl, writing any remaining output into the
-    # "rest" view. Aborts unless it fills "rest" exactly, so the total output
-    # is exactly the input length. For decryption, this is where the tag is
+    # "rest" view. Aborts unless it fills "rest" exactly, so the total output is
+    # exactly the input length. For decryption, this is where the tag is
     # checked.
     # @let rest: The part of the output that update did not write.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
@@ -1293,8 +1407,8 @@ sup Handle[PKeyCtxKind] {
     &mut self, ct: &mut View[U8], ss: &mut SecureVec[U8])
     -> Res[Void, OsslErr] {
     # Encapsulate a fresh shared secret to the context's public key. Both the
-    # ciphertext and shared secret are written into the buffers provided.
-    # Aborts if OpenSSL writes a different length to either.
+    # ciphertext and shared secret are written into the buffers provided. Aborts
+    # if OpenSSL writes a different length to either.
     # @let ct: The ciphertext output, exactly the algorithm's ciphertext size.
     # @let ss: The shared secret output, in secure memory, exactly its size.
     # @ret: Nothing for success, otherwise the wrapped ssl error.
@@ -1383,8 +1497,8 @@ sup Handle[PKeyCtxKind] {
   fun verify(
     &mut self, alg: &Handle[SignatureKind], params: &Handle[ParamsKind],
     msg: &View[U8], sig: &View[U8]) -> Res[Bool, OsslErr] {
-    # Verify a signature over a whole message with the context's public key.
-    # A mismatch is a result, not an error: it gives false, and only a genuine
+    # Verify a signature over a whole message with the context's public key. A
+    # mismatch is a result, not an error: it gives false, and only a genuine
     # failure gives the wrapped ssl error.
     # @let alg: The fetched signature algorithm, matching the key.
     # @let params: The same init params the signer used.
