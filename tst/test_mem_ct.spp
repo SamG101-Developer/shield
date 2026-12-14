@@ -1,0 +1,21 @@
+use shield::mem::ct::constant_eq
+
+!test
+fun test_eq() -> Void {
+  let vec_a = Vec[U8]::from(&[0_u8; 12_uz])
+  let vec_b = Vec[U8]::from(&[0_u8; 12_uz])
+  std::debug::assert(constant_eq(&vec_a, &vec_b))
+
+  drop(vec_a)
+  drop(vec_b)
+}
+
+!test
+fun test_ne() -> Void {
+  let vec_a = Vec[U8]::from(&[0_u8; 12_uz])
+  let vec_b = Vec[U8]::from(&[1_u8; 12_uz])
+  std::debug::assert(constant_eq(&vec_a, &vec_b).not)
+
+  drop(vec_a)
+  drop(vec_b)
+}
