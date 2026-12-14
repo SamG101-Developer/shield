@@ -1,0 +1,51 @@
+!public
+cls SignAlg {
+  # A signature algorithm, as Signer[A] and its keys use it.
+  # @cmp name: The EVP_PKEY and EVP_SIGNATURE algorithm name, carrying its own
+  #   "\0".
+  # @cmp public_len: The encoded public (verifying) key length, in bytes.
+  # @cmp signature_len: The signature length, in bytes.
+  # @cmp seed_len: The private key's stored form (the seed) length, in bytes.
+}
+
+sup SignAlg {
+  !public cmp name: &StrView = ""
+  !public cmp public_len: USize = 0_uz
+  !public cmp signature_len: USize = 0_uz
+  !public cmp seed_len: USize = 0_uz
+}
+
+!package
+fun max_context_len() -> USize {
+  # The longest context string FIPS 204 allows (it is length-prefixed with one
+  # byte).
+  # @ret: The maximum context string length, in bytes.
+
+  ret 255_uz
+}
+
+!public
+!zero_type
+cls MlDsa65 {
+  # ML-DSA-65 (FIPS 204), NIST security category 3.
+}
+
+sup MlDsa65 ext SignAlg {
+  !public cmp name: &StrView = "ML-DSA-65\0"
+  !public cmp public_len: USize = 1952_uz
+  !public cmp signature_len: USize = 3309_uz
+  !public cmp seed_len: USize = 32_uz
+}
+
+!public
+!zero_type
+cls MlDsa87 {
+  # ML-DSA-87 (FIPS 204), NIST security category 5; the CNSA 2.0 choice.
+}
+
+sup MlDsa87 ext SignAlg {
+  !public cmp name: &StrView = "ML-DSA-87\0"
+  !public cmp public_len: USize = 2592_uz
+  !public cmp signature_len: USize = 4627_uz
+  !public cmp seed_len: USize = 32_uz
+}

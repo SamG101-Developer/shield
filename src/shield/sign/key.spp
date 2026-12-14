@@ -1,0 +1,126 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::core::err::KeyLenErr
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sign::alg::SignAlg
+use shield::sign::err::SignKeyErr
+use shield::sys::handles::Handle
+use shield::sys::handles::PKeyKind
+use shield::sys::params::ParamBuilder
+
+!public
+cls VerifyingKey[A: SignAlg] {
+  # A public (verifying) key for "A": checks signatures the matching signing
+  # key made.
+  # @type A: The signature algorithm the key is for.
+  # @let pkey: The key.
+  # @let libctx: The context it was loaded in, kept alive with it.
+
+  !package pkey: Handle[PKeyKind]
+  !package libctx: LibCtx
+}
+
+sup [A: SignAlg] VerifyingKey[A] {
+  !public
+  fun from_bytes(libctx: &LibCtx, bytes: &View[U8]) -> Res[Self, SignKeyErr] {
+    # Load an encoded public key, as "to_bytes" produces.
+    # @let libctx: The library context to load the key in.
+    # @let bytes: Exactly A::public_len bytes.
+    # @ret: The key, otherwise KeyLenErr for a wrong length, or CryptoErr for
+    #   an encoding OpenSSL rejects.
+
+    # Check the length before OpenSSL sees the bytes.
+    case bytes.len() != A::public_len { ret Fail(err=KeyLenErr) }
+
+    # Load the key from its raw encoding, and keep the context with it.
+    let pkey = Handle[PKeyKind]::from_raw_public(libctx.get_handle(), A::name.view_ref(), libctx.get_props().view_ref(), bytes)
+      .map_err(CryptoErr::from)?
+    ret Pass(val=Self(pkey, libctx=libctx.clone()))
+  }
+
+  !public
+  fun to_bytes(&self) -> Vec[U8] {
+    # The encoded public key, to publish. Aborts if OpenSSL cannot give it,
+    # which it always can for a loaded key.
+    # @ret: The encoded key, A::public_len bytes.
+
+    # Create a zeroed buffer of the public key length, and write the key in.
+    let mut out = Vec[U8]::new_filled(A::public_len, 0_u8)
+    self.pkey.get_raw_public(&mut out).expect("a loaded key always has its public part")
+    ret out
+  }
+}
+
+!public
+cls SigningKey[A: SignAlg] {
+  # A private (signing) key for "A", with its public key. It is stored and
+  # exported as its seed, A::seed_len bytes (FIPS 204's xi), which regenerates
+  # the whole key pair. OpenSSL keeps the expanded private key in the secure
+  # heap, about 37 KB for ML-DSA-65 and 41 KB for ML-DSA-87 per key, so size
+  # SecureAlloc::init for the number of keys held at once.
+  # @type A: The signature algorithm the key is for.
+  # @let pkey: The key pair.
+  # @let libctx: The context it was made in, kept alive with it.
+
+  !package pkey: Handle[PKeyKind]
+  !package libctx: LibCtx
+}
+
+sup [A: SignAlg] SigningKey[A] {
+  !public
+  fun generate(libctx: &LibCtx) -> Res[Self, CryptoErr] {
+    # A new random key pair, from the context's DRBG.
+    # @let libctx: The library context to generate the key in.
+    # @ret: The key, otherwise CryptoErr.
+
+    # Generate the key pair, and keep the context with it.
+    let pkey = Handle[PKeyKind]::generate(libctx.get_handle(), A::name.view_ref(), libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+    ret Pass(val=Self(pkey, libctx=libctx.clone()))
+  }
+
+  !public
+  fun from_seed(libctx: &LibCtx, seed: &View[U8]) -> Res[Self, SignKeyErr] {
+    # Regenerate the key pair from a stored seed, as "seed" produces.
+    # @let libctx: The library context to generate the key in.
+    # @let seed: Exactly A::seed_len bytes; any container, as it is only read.
+    # @ret: The key, otherwise KeyLenErr for a wrong length, or CryptoErr.
+
+    # Check the length before OpenSSL sees the seed.
+    case seed.len() != A::seed_len { ret Fail(err=KeyLenErr) }
+
+    # Build the params holding the seed, which makes generation deterministic.
+    let mut bld = ParamBuilder::new().map_err(CryptoErr::from)?
+    bld.push_octets("seed\0", seed).map_err(CryptoErr::from)?
+    let params = bld.build().map_err(CryptoErr::from)?
+
+    # Generate the key pair from the seed, and keep the context with it.
+    let pkey = Handle[PKeyKind]::generate_with(libctx.get_handle(), A::name.view_ref(), libctx.get_props().view_ref(), &params)
+      .map_err(CryptoErr::from)?
+    ret Pass(val=Self(pkey, libctx=libctx.clone()))
+  }
+
+  !public
+  fun seed(&self) -> Res[SecureVec[U8], CryptoErr] {
+    # The key's seed, in secure memory: the form to store it in, and to load it
+    # back with "from_seed".
+    # @ret: The seed, A::seed_len bytes, otherwise CryptoErr.
+
+    # Create a zeroed secure buffer of the seed length, and read the seed in.
+    let mut out = SecureVec[U8]::new_filled_in(A::seed_len, 0_u8, SecureAlloc)
+    self.pkey.get_secret_param("seed\0".view_ref(), &mut out).map_err(CryptoErr::from)?
+    ret Pass(val=out)
+  }
+
+  !public
+  fun verifying_key(&self) -> VerifyingKey[A] {
+    # The matching public key, to publish. It shares the key pair rather than
+    # copying it, so the private key stays in memory while either is alive; use
+    # "to_bytes" and "from_bytes" for a public key that holds nothing secret.
+    # @ret: The verifying key.
+
+    # Take another reference to the key pair and the context.
+    ret VerifyingKey[A](pkey=self.pkey.clone(), libctx=self.libctx.clone())
+  }
+}

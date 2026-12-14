@@ -1,0 +1,107 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::sign::alg::SignAlg
+use shield::sign::alg::max_context_len
+use shield::sign::err::ContextLenErr
+use shield::sign::err::InvalidSignatureErr
+use shield::sign::err::SignatureErr
+use shield::sign::err::SignErr
+use shield::sign::key::SigningKey
+use shield::sign::key::VerifyingKey
+use shield::sys::handles::Handle
+use shield::sys::handles::ParamsKind
+use shield::sys::handles::PKeyCtxKind
+use shield::sys::handles::SignatureKind
+use shield::sys::params::ParamBuilder
+
+!public
+!zero_type
+cls Signer[A: SignAlg] {
+  # Signing and verifying whole messages (FIPS 204 "pure" ML-DSA). Signing is
+  # hedged: each signature mixes in fresh randomness, so signing one message
+  # twice gives two different, equally valid signatures.
+  # @type A: The signature algorithm.
+}
+
+sup [A: SignAlg] Signer[A] {
+  !public
+  fun sign(
+    key: &SigningKey[A], msg: &View[U8], context: &View[U8])
+    -> Res[Vec[U8], SignErr] {
+    # Sign "msg", bound to "context".
+    # @let key: The signing key.
+    # @let msg: The message.
+    # @let context: A context string (FIPS 204 "ctx") naming the signature's
+    #   purpose, so one signed for one use does not verify for another; at most
+    #   255 bytes, may be empty.
+    # @ret: The signature, A::signature_len bytes, otherwise ContextLenErr or
+    #   CryptoErr.
+
+    # Check the context string length before OpenSSL sees it.
+    case context.len() > max_context_len() { ret Fail(err=ContextLenErr) }
+
+    # Fetch the algorithm, build the params, and create a context for the key.
+    let alg = Self::fetch(&key.libctx)?
+    let params = Self::params(context)?
+    let mut ctx = Handle[PKeyCtxKind]::from_pkey(key.libctx.get_handle(), &key.pkey, key.libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+
+    # Create a zeroed buffer of the signature length, and sign into it.
+    let mut sig = Vec[U8]::new_filled(A::signature_len, 0_u8)
+    ctx.sign(&alg, &params, msg, &mut sig).map_err(CryptoErr::from)?
+    ret Pass(val=sig)
+  }
+
+  !public
+  fun verify(
+    key: &VerifyingKey[A], msg: &View[U8], context: &View[U8], sig: &View[U8])
+    -> Res[Void, SignatureErr] {
+    # Check that "sig" is a signature over "msg" and "context" by the signing
+    # key matching "key".
+    # @let key: The verifying key.
+    # @let msg: The message.
+    # @let context: The context string the signer used; at most 255 bytes.
+    # @let sig: The signature.
+    # @ret: Nothing if it verifies, otherwise InvalidSignatureErr (also for a
+    #   signature of the wrong length), ContextLenErr, or CryptoErr.
+
+    # Check the context string and signature lengths before OpenSSL sees them.
+    case context.len() > max_context_len() { ret Fail(err=ContextLenErr) }
+    case sig.len() != A::signature_len { ret Fail(err=InvalidSignatureErr) }
+
+    # Fetch the algorithm, build the params, and create a context for the key.
+    let alg = Self::fetch(&key.libctx)?
+    let params = Self::params(context)?
+    let mut ctx = Handle[PKeyCtxKind]::from_pkey(key.libctx.get_handle(), &key.pkey, key.libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+
+    # Verify the signature, turning a mismatch into InvalidSignatureErr.
+    let valid = ctx.verify(&alg, &params, msg, sig).map_err(CryptoErr::from)?
+    case valid.not { ret Fail(err=InvalidSignatureErr) }
+    ret Pass[Void]()
+  }
+
+  !private
+  fun fetch(libctx: &LibCtx) -> Res[Handle[SignatureKind], CryptoErr] {
+    # The EVP_SIGNATURE for "A", under the context's property query.
+    # @let libctx: The library context to fetch from.
+    # @ret: The algorithm, otherwise CryptoErr.
+
+    ret Handle[SignatureKind]::fetch(libctx.get_handle(), A::name.view_ref(), libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)
+  }
+
+  !private
+  fun params(context: &View[U8]) -> Res[Handle[ParamsKind], CryptoErr] {
+    # The init params: the context string, when there is one.
+    # @let context: The context string; may be empty.
+    # @ret: The params, otherwise CryptoErr.
+
+    # Push the context string only if it is not empty, and build the params.
+    let mut bld = ParamBuilder::new().map_err(CryptoErr::from)?
+    case context.is_empty().not {
+      bld.push_octets("context-string\0", context).map_err(CryptoErr::from)?
+    }
+    ret bld.build().map_err(CryptoErr::from)
+  }
+}
