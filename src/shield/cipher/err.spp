@@ -1,11 +1,22 @@
-!public !zero_type
-cls DecryptFailedErr { }
+use shield::core::err::CryptoErr
 
 !public !zero_type
-cls KeyExhaustedErr { }
+cls DecryptFailedErr {
+  # The error for a sealed message that does not open: it is too short to hold a
+  # nonce and tag, or it fails authentication. A wrong key, a wrong aad, and
+  # tampered input are deliberately not told apart.
+}
+
+!public !zero_type
+cls KeyExhaustedErr {
+  # The error for a key that has sealed the most messages its algorithm allows
+  # with random nonces; a new key must be used.
+}
 
 !public
 type OpenErr = DecryptFailedErr or CryptoErr
+# The error from opening: the message did not open, or OpenSSL failed.
 
 !public
 type SealErr = KeyExhaustedErr or CryptoErr
+# The error from sealing: the key is used up, or OpenSSL failed.

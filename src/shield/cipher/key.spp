@@ -7,18 +7,33 @@ use shield::mem::types::SecureVec
 
 !public
 cls SymKey[A: AeadAlg] {
+  # A symmetric key for the AEAD algorithm "A", held in secure memory and always
+  # exactly the algorithm's key length.
+  # @type A: The AEAD algorithm the key is for.
+  # @let bytes: The key bytes.
+
   !package bytes: SecureVec[U8]
 }
 
 sup [A: AeadAlg] SymKey[A] {
   !public
   fun generate(libctx: &LibCtx) -> Res[Self, CryptoErr] {
+    # A new random key, from the context's private DRBG.
+    # @let libctx: The library context to draw the key from.
+    # @ret: The key, otherwise CryptoErr.
+
+    # Draw the algorithm's key length of secret bytes, and wrap them.
     let bytes = libctx.random_secret(A::key_len)?
     ret Pass(val=Self(bytes))
   }
 
   !public
   fun from_secure(bytes: SecureVec[U8]) -> Res[Self, KeyLenErr] {
+    # A key from existing bytes, already in secure memory, which it takes.
+    # @let bytes: The key bytes, exactly the algorithm's key length.
+    # @ret: The key, otherwise KeyLenErr if the length is wrong.
+
+    # Check the length is the algorithm's key length, and wrap the bytes.
     ret case bytes.len() != A::key_len { Fail(err=KeyLenErr) } else { Pass(val=Self(bytes)) }
   }
 }
