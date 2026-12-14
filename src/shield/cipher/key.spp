@@ -1,0 +1,24 @@
+use shield::cipher::alg::AeadAlg
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::core::err::KeyLenErr
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+
+!public
+cls SymKey[A: AeadAlg] {
+  !package bytes: SecureVec[U8]
+}
+
+sup [A: AeadAlg] SymKey[A] {
+  !public
+  fun generate(libctx: &LibCtx) -> Res[Self, CryptoErr] {
+    let bytes = libctx.random_secret(A::key_len)?
+    ret Pass(val=Self(bytes))
+  }
+
+  !public
+  fun from_secure(bytes: SecureVec[U8]) -> Res[Self, KeyLenErr] {
+    ret case bytes.len() != A::key_len { Fail(err=KeyLenErr) } else { Pass(val=Self(bytes)) }
+  }
+}

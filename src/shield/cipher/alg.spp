@@ -1,0 +1,107 @@
+!public
+cls AeadAlg { }
+sup AeadAlg {
+  !public cmp name: &StrView = ""
+  !public cmp key_len: USize = 0_uz
+  !public cmp nonce_len: USize = 0_uz
+  !public cmp tag_len: USize = 0_uz
+  !public cmp max_messages: USize = 10000_uz # TODO: CHANGE
+}
+
+# ---------- AES-GCM ----------
+
+!public
+!zero_type
+cls Aes128Gcm { }
+sup Aes128Gcm ext AeadAlg {
+  !public cmp name: &StrView = "AES-128-GCM\0"
+  !public cmp key_len: USize = 16_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+!public
+!zero_type
+cls Aes192Gcm { }
+sup Aes192Gcm ext AeadAlg {
+  !public cmp name: &StrView = "AES-192-GCM\0"
+  !public cmp key_len: USize = 24_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+!public
+!zero_type
+cls Aes256Gcm { }
+sup Aes256Gcm ext AeadAlg {
+  !public cmp name: &StrView = "AES-256-GCM\0"
+  !public cmp key_len: USize = 32_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+# ---------- AES-OCB (OCB3, RFC 7253) ----------
+
+!public
+!zero_type
+cls Aes128Ocb { }
+sup Aes128Ocb ext AeadAlg {
+  !public cmp name: &StrView = "AES-128-OCB\0"
+  !public cmp key_len: USize = 16_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+!public
+!zero_type
+cls Aes192Ocb { }
+sup Aes192Ocb ext AeadAlg {
+  !public cmp name: &StrView = "AES-192-OCB\0"
+  !public cmp key_len: USize = 24_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+!public
+!zero_type
+cls Aes256Ocb { }
+sup Aes256Ocb ext AeadAlg {
+  !public cmp name: &StrView = "AES-256-OCB\0"
+  !public cmp key_len: USize = 32_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+# ---------- AES-GCM-SIV (RFC 8452) ----------
+
+!public
+!zero_type
+cls Aes128GcmSiv { }
+sup Aes128GcmSiv ext AeadAlg {
+  !public cmp name: &StrView = "AES-128-GCM-SIV\0"
+  !public cmp key_len: USize = 16_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+!public
+!zero_type
+cls Aes256GcmSiv { }
+sup Aes256GcmSiv ext AeadAlg {
+  !public cmp name: &StrView = "AES-256-GCM-SIV\0"
+  !public cmp key_len: USize = 32_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}
+
+# ---------- ChaCha20-Poly1305 (RFC 8439) ----------
+
+!public
+!zero_type
+cls ChaCha20Poly1305 { }
+sup ChaCha20Poly1305 ext AeadAlg {
+  !public cmp name: &StrView = "ChaCha20-Poly1305\0"
+  !public cmp key_len: USize = 32_uz
+  !public cmp nonce_len: USize = 12_uz
+  !public cmp tag_len: USize = 16_uz
+}

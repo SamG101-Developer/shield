@@ -1,0 +1,11 @@
+!public !zero_type
+cls DecryptFailedErr { }
+
+!public !zero_type
+cls KeyExhaustedErr { }
+
+!public
+type OpenErr = DecryptFailedErr or CryptoErr
+
+!public
+type SealErr = KeyExhaustedErr or CryptoErr

@@ -1,0 +1,150 @@
+use shield::cipher::alg::AeadAlg
+use shield::cipher::err::DecryptFailedErr
+use shield::cipher::err::KeyExhaustedErr
+use shield::cipher::err::OpenErr
+use shield::cipher::err::SealErr
+use shield::cipher::key::SymKey
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sys::err::OsslErr
+use shield::sys::handles::CipherCtxKind
+use shield::sys::handles::CipherKind
+use shield::sys::handles::Handle
+use shield::sys::handles::LibCtxKind
+
+!public
+cls Aead[A: AeadAlg] {
+  !private cipher: Handle[CipherKind]
+  !private key: SymKey[A]
+  !private libctx: LibCtx
+  !private sealed: U64
+}
+
+sup [A: AeadAlg] Aead[A] {
+  !public
+  fun new(libctx: &LibCtx, key: SymKey[A]) -> Res[Self, CryptoErr] {
+    ret Handle[CipherKind]::fetch(libctx.get_handle(), A::name.view_ref(), libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)
+      .map(|cipher: Handle[CipherKind] caps &libctx, key| Self(cipher, key, libctx=libctx.clone()))
+  }
+
+  !public
+  fun seal(
+    &mut self, aad: &View[U8], pt: &View[U8]) -> Res[Vec[U8], SealErr] {
+    # Seal the plaintext and aad under a randomly-generated nonce. Calls the
+    # internal `seal_with_nonce` method.
+    # @let aad: Additional text for authentication.
+    # @let pt: The plaintext, from a secure vector, to seal.
+    # @ret: nonce || ct || tag, the same layout as seal and what open takes.
+
+    # Ranomly generate the nonce from the core context random generator, and
+    # forward it, along with the aad and plaintext, into the internal seal.
+    let nonce = self.libctx.random_bytes(A::nonce_len)?
+    ret self.seal_with_nonce(&nonce, &aad, &pt)
+  }
+
+  !package
+  fun seal_with_nonce(
+    &mut self, nonce: &View[U8], aad: &View[U8], pt: &View[U8])
+    -> Res[Vec[U8], SealErr] {
+    # Seal under a nonce the caller chose, for the known-answer tests. Package
+    # only: reusing a nonce under one key breaks GCM, OCB and ChaCha20-Poly1305,
+    # so the public seal always draws a fresh random one.
+    # @let nonce: Pre-determined nonce to ensure randomization.
+    # @let aad: Additional text for authentication.
+    # @let pt: The plaintext, from a secure vector, to seal.
+    # @ret: nonce || ct || tag, the same layout as seal and what open takes.
+
+    # Run error guards on the nonce length and the number of messages sealed,
+    # then increment the seal counter.
+    std::abort::abort_if(nonce.len() != A::nonce_len)
+    case self.sealed >= A::max_messages { ret Fail(err=KeyExhaustedErr) }
+    self.sealed += 1_u64
+
+    # Local storage of the nonce length and tag length of the algorithm for
+    # cleaner usage. Note these are local so not comptime usable.
+    let n = A::nonce_len
+    let t = A::tag_len
+
+    # Create the tag and ciphtext vectors, and the overall "out" vector that
+    # will absorb all the other vectors.
+    let mut tag = Vec[U8]::new_filled(t, 0_u8)
+    let mut ct = Vec[U8]::new_filled(pt.len(), 0_u8)
+    let mut out = Vec[U8]::new_with_capacity(n + pt.len() + t)
+    out.append_from_view(&nonce)
+
+    # Create the context and return a crypto error if it fails. Otherwise, call
+    # the internal "seal" method on the context.
+    Handle[CipherCtxKind]::new()
+      .map_err(CryptoErr::from)?
+      .seal(&self.cipher, &self.key.bytes, &nonce, aad, &pt, &mut ct, &mut tag)
+      .map_err(CryptoErr::from)?
+
+    # Merge the ciphertext and tag into the "out" (currently only contains the
+    # nonce).
+    out.append_many(ct)
+    out.append_many(tag)
+    ret Pass(val=out)
+  }
+
+  !public
+  fun open(
+    &self, aad: &View[U8], sealed: &View[U8]) -> Res[SecureVec[U8], OpenErr] {
+    # Open a sealed bytestring using the stored key, and aad provided, into a
+    # new secure vector. The nonce and tag are read from the seal. See
+    # open_into to choose the output buffer, e.g. to reuse one across calls.
+    # @let aad: Additional text for authentication.
+    # @let sealed: The encrypted and authenticated output.
+    # @ret: The opened plaintext, stored in a secure vector.
+
+    # Create a new secure vector and send it into the "open_into" function that
+    # unseals the "seal" into the "into" vector. Propagate errors out.
+    let mut pt = SecureVec[U8]::new_in(SecureAlloc)
+    self.open_into(&aad, &sealed, &mut pt)?
+    ret Pass(val=pt)
+  }
+
+  !public
+  fun open_into(
+    &self, aad: &View[U8], sealed: &View[U8], into: &mut SecureVec[U8])
+    -> Res[Void, OpenErr] {
+    # Open a sealed bytestring using the stored key, and aad provided, into a
+    # buffer the caller owns. Whatever "into" held is replaced: on success it
+    # holds exactly the plaintext, and on failure it is wiped and left empty,
+    # so unverified plaintext never reaches the caller.
+    # @let aad: Additional text for authentication.
+    # @let sealed: The encrypted and authenticated output, nonce || ct || tag.
+    # @let into: The buffer for the plaintext; resized to fit it.
+    # @ret: Nothing on success, otherwise an error.
+
+    # Local storage of the nonce length and tag length of the algorithm for
+    # cleaner usage. If the sealed size is less than the sum of these lengths
+    # then this operation can't work.
+    let n = A::nonce_len
+    let t = A::tag_len
+    case sealed.len() < n + t { ret Fail(err=DecryptFailedErr) }
+    let ct_end = sealed.len() - t
+
+    # Split the sealed bytes into a nonce, ciphertext and tag, by index. These
+    # views are all readonly, so safe to co-exist.
+    let nonce = sealed[to A::nonce_len]
+    let ct = sealed[A::nonce_len to ct_end]
+    let tag = sealed[ct_end to]
+
+    # Size the output to exactly the ciphertext length, discarding old contents.
+    into.truncate(0_uz)
+    into.resize(ct_end - n, 0_u8)
+
+    # Create the context and return a crypto error if it fails. Otherwise, call
+    # the internal "open" method on the context, wiping the output if the
+    # message does not verify.
+    ret Handle[CipherCtxKind]::new().map_err(CryptoErr::from)?
+      .open(&self.cipher, &self.key.bytes, nonce, &aad, ct, tag, &mut into)
+      .map_err(|e: OsslErr caps &mut into| {
+        into.wipe()
+        CryptoErr::from(e)
+      })
+  }
+}
