@@ -3,9 +3,9 @@ use std::num::bases::Zero
 
 use shield::mem::alloc::SecureAlloc
 
-!package type SecureArr[T, cmp n: USize] = Arr[T, n]
-!package type SecureStr = Str[SecureAlloc]
-!package type SecureVec[T] = Vec[T, SecureAlloc]
+!public type SecureArr[T, cmp n: USize] = Arr[T, n]
+!public type SecureStr = Str[SecureAlloc]
+!public type SecureVec[T] = Vec[T, SecureAlloc]
 
 sup [T: Clone and Zero] SecureVec[T] {
   !public
