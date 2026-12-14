@@ -1,0 +1,47 @@
+use shield::core::err::CryptoErr
+
+!public
+!zero_type
+cls CertParseErr {
+  # The error for bytes that are not exactly one certificate in canonical DER:
+  # malformed, followed by trailing bytes, or encoded non-canonically.
+}
+
+!public
+!zero_type
+cls CertKeyTypeErr {
+  # The error for a certificate whose public key is not of the algorithm asked
+  # for.
+}
+
+!public
+!zero_type
+cls CertNameErr {
+  # The error for a common name or DNS name that shield will not put in a
+  # certificate: empty, too long, or with a character outside the allowed set.
+}
+
+!public
+cls CertChainErr {
+  # The error for a chain that does not verify: no path to an anchor, a bad
+  # signature, a certificate outside its validity, or the wrong purpose or host.
+  # @let reason: OpenSSL's X509_V_ERR_* code (e.g. 10 for an expired
+  #   certificate, 62 for a hostname mismatch), for diagnostics.
+
+  !public reason: S32
+}
+
+# The error from loading a certificate: the bytes are not one certificate in
+# canonical DER, or OpenSSL failed.
+!public
+type CertLoadErr = CertParseErr or CryptoErr
+
+# The error from issuing a certificate: a name is not allowed, or OpenSSL
+# failed.
+!public
+type IssueErr = CertNameErr or CryptoErr
+
+# The error from verifying a chain: it does not verify, the leaf's key is not
+# of the algorithm asked for, or OpenSSL failed.
+!public
+type CertVerifyErr = CertChainErr or CertKeyTypeErr or CryptoErr

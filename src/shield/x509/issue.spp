@@ -1,0 +1,330 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::sign::alg::SignAlg
+use shield::sign::key::SigningKey
+use shield::sign::key::VerifyingKey
+use shield::sys::handles::Handle
+use shield::sys::handles::PKeyKind
+use shield::sys::x509::X509Kind
+use shield::sys::x509::X509NameKind
+use shield::x509::cert::Certificate
+use shield::x509::err::CertNameErr
+use shield::x509::err::IssueErr
+
+!public
+!zero_type
+cls CertIssuer {
+  # Issuing certificates under one fixed, minimal profile per kind, signed
+  # with ML-DSA. Every certificate is version 3, with a random 63-bit serial,
+  # a validity from now for "days" days, subject and authority key
+  # identifiers, and only the extensions its kind needs:
+  # - a CA: basicConstraints CA:TRUE, keyUsage keyCertSign and cRLSign;
+  # - a server: CA:FALSE, digitalSignature, extendedKeyUsage serverAuth, and
+  #   its DNS name as the subject alternative name (and common name);
+  # - a client: CA:FALSE, digitalSignature, extendedKeyUsage clientAuth.
+  # Prefer short validity periods: shield does not do revocation.
+}
+
+sup CertIssuer {
+  !public
+  fun self_signed_ca[A: SignAlg](
+    key: &SigningKey[A], common_name: &StrView, days: U32)
+    -> Res[Certificate, IssueErr] {
+    # A self-signed root CA certificate for "key".
+    # @type A: The CA key's signature algorithm.
+    # @let key: The CA's key: its public half is the subject key, and it signs
+    #   the certificate.
+    # @let common_name: The CA's name, as both subject and issuer; 1 to 64
+    #   printable ASCII characters.
+    # @let days: How long it is valid, from now.
+    # @ret: The certificate, otherwise CertNameErr or CryptoErr.
+
+    # Check the name, and start a certificate that is its own issuer.
+    Self::check_common_name(&common_name)?
+    let mut x = Self::start(&key.libctx, &key.pkey, &common_name, days, std::cffi::null_ptr(), true)?
+
+    # Add the CA extensions, with the certificate itself as the issuer, and
+    # sign it with its own key.
+    let issuer = x.raw()
+    Self::ca_extensions(&mut x, issuer)?
+    ret Self::finish(&key.libctx, x, &key.pkey)
+  }
+
+  !public
+  fun issue_ca[A: SignAlg, B: SignAlg](
+    issuer: &Certificate, issuer_key: &SigningKey[A], subject: &VerifyingKey[B],
+    common_name: &StrView, days: U32) -> Res[Certificate, IssueErr] {
+    # An intermediate CA certificate for "subject", signed by "issuer".
+    # @type A: The issuing CA's signature algorithm.
+    # @type B: The new CA's signature algorithm.
+    # @let issuer: The issuing CA's certificate.
+    # @let issuer_key: Its signing key.
+    # @let subject: The new CA's public key.
+    # @let common_name: The new CA's name; 1 to 64 printable ASCII characters.
+    # @let days: How long it is valid, from now.
+    # @ret: The certificate, otherwise CertNameErr or CryptoErr.
+
+    # Check the name, and start a certificate under the issuer's name.
+    Self::check_common_name(&common_name)?
+    let mut x = Self::start(
+      &issuer_key.libctx, &subject.pkey, &common_name, days,
+      issuer.x509.subject_name(), false)?
+
+    # Add the CA extensions, and sign it with the issuer's key.
+    Self::ca_extensions(&mut x, issuer.x509.raw())?
+    ret Self::finish(&issuer_key.libctx, x, &issuer_key.pkey)
+  }
+
+  !public
+  fun issue_server[A: SignAlg, B: SignAlg](
+    issuer: &Certificate, issuer_key: &SigningKey[A], subject: &VerifyingKey[B],
+    dns_name: &StrView, days: U32) -> Res[Certificate, IssueErr] {
+    # A server certificate for "subject", for the host "dns_name".
+    # @type A: The issuing CA's signature algorithm.
+    # @type B: The server's signature algorithm.
+    # @let issuer: The issuing CA's certificate.
+    # @let issuer_key: Its signing key.
+    # @let subject: The server's public key.
+    # @let dns_name: The server's host name: letters, digits, hyphens and
+    #   dots, labels of 1 to 63 characters, 253 at most, no wildcards.
+    # @let days: How long it is valid, from now.
+    # @ret: The certificate, otherwise CertNameErr or CryptoErr.
+
+    # Check the host name, and start a certificate under the issuer's name,
+    # with the host name as its common name.
+    Self::check_dns_name(&dns_name)?
+    let mut x = Self::start(
+      &issuer_key.libctx, &subject.pkey, &dns_name, days,
+      issuer.x509.subject_name(), false)?
+
+    # Add the server extensions.
+    let issuer_raw = issuer.x509.raw()
+    Self::leaf_extensions(&mut x, issuer_raw, "serverAuth\0")?
+
+    # Add the host name as the subject alternative name: "DNS:<name>\0".
+    let mut san = Vec[U8]::new()
+    san.append_from_view("DNS:".view_ref())
+    san.append_from_view(dns_name.view_ref())
+    san.append(0_u8)
+    x
+      .add_ext(issuer_raw, "subjectAltName\0".view_ref(), &san)
+      .map_err(CryptoErr::from)?
+
+    # Sign it with the issuer's key.
+    ret Self::finish(&issuer_key.libctx, x, &issuer_key.pkey)
+  }
+
+  !public
+  fun issue_client[A: SignAlg, B: SignAlg](
+    issuer: &Certificate, issuer_key: &SigningKey[A], subject: &VerifyingKey[B],
+    common_name: &StrView, days: U32) -> Res[Certificate, IssueErr] {
+    # A client certificate for "subject", named "common_name".
+    # @type A: The issuing CA's signature algorithm.
+    # @type B: The client's signature algorithm.
+    # @let issuer: The issuing CA's certificate.
+    # @let issuer_key: Its signing key.
+    # @let subject: The client's public key.
+    # @let common_name: The client's name; 1 to 64 printable ASCII characters.
+    # @let days: How long it is valid, from now.
+    # @ret: The certificate, otherwise CertNameErr or CryptoErr.
+
+    # Check the name, and start a certificate under the issuer's name.
+    Self::check_common_name(&common_name)?
+    let mut x = Self::start(
+      &issuer_key.libctx, &subject.pkey, &common_name, days,
+      issuer.x509.subject_name(), false)?
+
+    # Add the client extensions, and sign it with the issuer's key.
+    Self::leaf_extensions(&mut x, issuer.x509.raw(), "clientAuth\0")?
+    ret Self::finish(&issuer_key.libctx, x, &issuer_key.pkey)
+  }
+
+  !private
+  fun start(
+    libctx: &LibCtx, subject_key: &Handle[PKeyKind], common_name: &StrView,
+    days: U32, issuer_name: std::cffi::CVoidPtr, self_signed: Bool)
+    -> Res[Handle[X509Kind], CryptoErr] {
+    # A certificate with everything but its extensions and signature. A
+    # self-signed one is its own issuer, so "issuer_name" is ignored.
+    # @let libctx: The library context to create the certificate in.
+    # @let subject_key: The public key the certificate is for.
+    # @let common_name: The subject's common name, already checked.
+    # @let days: How long it is valid, from now.
+    # @let issuer_name: The issuer's subject name (an X509_NAME*); ignored when
+    #   self-signed.
+    # @let self_signed: Whether the subject is also the issuer.
+    # @ret: The unsigned certificate, otherwise CryptoErr.
+
+    # Build the subject name, with the common name as its only entry.
+    let mut name = Handle[X509NameKind]::new().map_err(CryptoErr::from)?
+    name
+      .add_utf8("CN\0".view_ref(), common_name.view_ref())
+      .map_err(CryptoErr::from)?
+
+    # Create the certificate, and draw its serial.
+    let mut x = Handle[X509Kind]::new(libctx.get_handle(), libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+    let serial = Self::serial(libctx)?
+
+    # Set the version, serial, names, validity and key; a self-signed
+    # certificate's issuer name is its own subject name.
+    let issuer = case self_signed { name.raw() } else { issuer_name }
+    x
+      .set_v3_basics(serial, &name, issuer, S64::from(days), subject_key)
+      .map_err(CryptoErr::from)?
+    ret Pass(val=x)
+  }
+
+  !private
+  fun ca_extensions(x: &mut Handle[X509Kind], issuer: std::cffi::CVoidPtr) -> Res[Void, CryptoErr] {
+    # Add a CA's extensions: critical basicConstraints CA:TRUE and keyUsage
+    # keyCertSign and cRLSign, then the key identifiers.
+    # @let x: The certificate to add them to.
+    # @let issuer: The issuer's certificate (an X509*), which the authority key
+    #   identifier is read from; the certificate itself when self-signed.
+    # @ret: Nothing for success, otherwise CryptoErr.
+
+    # Add the constraints and key usage, both critical.
+    x
+      .add_ext(issuer, "basicConstraints\0".view_ref(), "critical,CA:TRUE\0".view_ref())
+      .map_err(CryptoErr::from)?
+    x
+      .add_ext(issuer, "keyUsage\0".view_ref(), "critical,keyCertSign,cRLSign\0".view_ref())
+      .map_err(CryptoErr::from)?
+
+    # Add the subject key identifier before the authority one, as a
+    # self-signed certificate's authority key identifier is read from it.
+    x
+      .add_ext(issuer, "subjectKeyIdentifier\0".view_ref(), "hash\0".view_ref())
+      .map_err(CryptoErr::from)?
+    ret x
+      .add_ext(issuer, "authorityKeyIdentifier\0".view_ref(), "keyid:always\0".view_ref())
+      .map_err(CryptoErr::from)
+  }
+
+  !private
+  fun leaf_extensions(
+    x: &mut Handle[X509Kind], issuer: std::cffi::CVoidPtr, usage: &StrView)
+    -> Res[Void, CryptoErr] {
+    # Add a leaf's extensions: critical basicConstraints CA:FALSE and keyUsage
+    # digitalSignature, the extended key usage, then the key identifiers.
+    # @let x: The certificate to add them to.
+    # @let issuer: The issuer's certificate (an X509*), which the authority key
+    #   identifier is read from.
+    # @let usage: The extendedKeyUsage value (serverAuth or clientAuth),
+    #   carrying its own "\0".
+    # @ret: Nothing for success, otherwise CryptoErr.
+
+    # Add the constraints and key usage, both critical, and the extended key
+    # usage.
+    x
+      .add_ext(issuer, "basicConstraints\0".view_ref(), "critical,CA:FALSE\0".view_ref())
+      .map_err(CryptoErr::from)?
+    x
+      .add_ext(issuer, "keyUsage\0".view_ref(), "critical,digitalSignature\0".view_ref())
+      .map_err(CryptoErr::from)?
+    x
+      .add_ext(issuer, "extendedKeyUsage\0".view_ref(), usage.view_ref())
+      .map_err(CryptoErr::from)?
+
+    # Add the subject and authority key identifiers.
+    x
+      .add_ext(issuer, "subjectKeyIdentifier\0".view_ref(), "hash\0".view_ref())
+      .map_err(CryptoErr::from)?
+    ret x
+      .add_ext(issuer, "authorityKeyIdentifier\0".view_ref(), "keyid:always\0".view_ref())
+      .map_err(CryptoErr::from)
+  }
+
+  !private
+  fun finish(
+    libctx: &LibCtx, x: Handle[X509Kind], issuer_key: &Handle[PKeyKind])
+    -> Res[Certificate, CryptoErr] {
+    # Sign a finished certificate, and wrap it.
+    # @let libctx: The context the certificate is kept with.
+    # @let x: The certificate, with all its extensions.
+    # @let issuer_key: The issuer's private key; the subject's own when
+    #   self-signed.
+    # @ret: The certificate, otherwise CryptoErr.
+
+    # Sign it, and wrap it with the context.
+    let mut signed = x
+    signed.sign(issuer_key).map_err(CryptoErr::from)?
+    ret Pass(val=Certificate(x509=signed, libctx=libctx.clone()))
+  }
+
+  !private
+  fun serial(libctx: &LibCtx) -> Res[U64, CryptoErr] {
+    # A random serial: a 63-bit value from the DRBG with its lowest bit set, so
+    # it is a positive, non-zero INTEGER that fits a U64. That leaves 62 random
+    # bits.
+    # @let libctx: The library context to draw the bytes from.
+    # @ret: The serial, otherwise CryptoErr.
+
+    # Draw 8 random bytes, and read them big-endian.
+    let mut bytes = Vec[U8]::new_filled(8_uz, 0_u8)
+    libctx.fill_random(&mut bytes)?
+    let mut value = 0_u64
+    loop b in bytes.iter_ref() {
+      value = (value << 8_u32) | U64::from(b@)
+    }
+
+    # Clear the top bit so it is positive, and set the lowest so it is never
+    # zero.
+    ret Pass(val=(value >> 1_u32) | 1_u64)
+  }
+
+  !private
+  fun check_common_name(name: &StrView) -> Res[Void, CertNameErr] {
+    # Check a common name: 1 to 64 (RFC 5280's ub-common-name) printable ASCII
+    # characters.
+    # @let name: The name.
+    # @ret: Nothing if it is allowed, otherwise CertNameErr.
+
+    # Check the length, then every byte against the printable range.
+    case name.len() == 0_uz or name.len() > 64_uz { ret Fail(err=CertNameErr) }
+    loop b in name.bytes() {
+      case b < 0x20_u8 or b > 0x7e_u8 { ret Fail(err=CertNameErr) }
+    }
+    ret Pass[Void]()
+  }
+
+  !private
+  fun check_dns_name(name: &StrView) -> Res[Void, CertNameErr] {
+    # Check a host name (RFC 1123): labels of letters, digits and hyphens, 1 to
+    # 63 long, not starting or ending with a hyphen, joined by dots; 253 at
+    # most. This also keeps the name from carrying a comma or colon into the
+    # extension value it is written into.
+    # @let name: The name.
+    # @ret: Nothing if it is allowed, otherwise CertNameErr.
+
+    # Check the overall length.
+    case name.len() == 0_uz or name.len() > 253_uz { ret Fail(err=CertNameErr) }
+
+    # Walk the bytes, counting the current label's length and remembering the
+    # previous byte (a dot to begin with, as if a label had just ended).
+    let mut label = 0_uz
+    let mut prev = 0x2e_u8
+    loop b in name.bytes() {
+      let letter = (b >= 0x61_u8 and b <= 0x7a_u8) or (b >= 0x41_u8 and b <= 0x5a_u8)
+      let digit = b >= 0x30_u8 and b <= 0x39_u8
+      case b == 0x2e_u8 {
+        # A dot ends a label, which must not be empty or end with a hyphen.
+        case label == 0_uz or prev == 0x2d_u8 { ret Fail(err=CertNameErr) }
+        label = 0_uz
+      } else {
+        # Anything else must be a letter, digit or hyphen; a hyphen may not
+        # start a label, and no label may pass 63.
+        case (letter or digit or b == 0x2d_u8).not { ret Fail(err=CertNameErr) }
+        case b == 0x2d_u8 and label == 0_uz { ret Fail(err=CertNameErr) }
+        label += 1_uz
+        case label > 63_uz { ret Fail(err=CertNameErr) }
+      }
+      prev = b
+    }
+
+    # The last label must not be empty (no trailing dot) or end with a hyphen.
+    case label == 0_uz or prev == 0x2d_u8 { ret Fail(err=CertNameErr) }
+    ret Pass[Void]()
+  }
+}

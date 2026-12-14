@@ -1,0 +1,68 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::mem::ct::constant_eq
+use shield::sign::alg::SignAlg
+use shield::sign::key::VerifyingKey
+use shield::sys::err::OsslErr
+use shield::sys::handles::Handle
+use shield::sys::x509::X509Kind
+use shield::x509::err::CertKeyTypeErr
+use shield::x509::err::CertLoadErr
+use shield::x509::err::CertParseErr
+
+!public
+cls Certificate {
+  # An X.509 certificate. Its contents are not trusted until a TrustStore has
+  # verified a chain ending in it.
+  # @let x509: The certificate.
+  # @let libctx: The context it was made or loaded in, kept alive with it.
+
+  !package x509: Handle[X509Kind]
+  !package libctx: LibCtx
+}
+
+sup Certificate {
+  !public
+  fun from_der(libctx: &LibCtx, der: &View[U8]) -> Res[Self, CertLoadErr] {
+    # Load a certificate from DER. The input must be exactly one certificate
+    # in canonical DER: it is re-encoded and compared, which rejects trailing
+    # bytes and non-canonical encodings (a classic source of parser confusion).
+    # @let libctx: The library context to load the certificate in; its key is
+    #   later fetched from it.
+    # @let der: The encoding.
+    # @ret: The certificate, otherwise CertParseErr, or CryptoErr if it cannot
+    #   be re-encoded.
+
+    # Parse the DER; any failure here is a parse error.
+    let x509 = Handle[X509Kind]::from_der(libctx.get_handle(), libctx.get_props().view_ref(), &der)
+      .map_err(|e: OsslErr| CertParseErr)?
+
+    # Re-encode it, and reject the input unless it is the same, byte for byte.
+    let again = x509.to_der().map_err(CryptoErr::from)?
+    case again.len() != der.len() or constant_eq(&again, &der).not { ret Fail(err=CertParseErr) }
+    ret Pass(val=Self(x509, libctx=libctx.clone()))
+  }
+
+  !public
+  fun to_der(&self) -> Vec[U8] {
+    # The certificate's DER encoding.
+    # @ret: The encoding.
+
+    # Encode it; this cannot fail, as every certificate was either issued here
+    # or loaded and re-encoded already.
+    ret self.x509.to_der().expect("an issued or loaded certificate always encodes")
+  }
+
+  !public
+  fun public_key[A: SignAlg](&self) -> Res[VerifyingKey[A], CertKeyTypeErr] {
+    # The certificate's public key, as a verifying key for A. Use the key a
+    # TrustStore returns for a verified chain; this one is unverified.
+    # @type A: The signature algorithm the key is expected to be for.
+    # @ret: The key, otherwise CertKeyTypeErr if it is not an A key.
+
+    # Get the key, check it is an A key, and wrap it.
+    let pkey = self.x509.get_pubkey().map_err(|e: OsslErr| CertKeyTypeErr)?
+    case pkey.is_a(A::name.view_ref()).not { ret Fail(err=CertKeyTypeErr) }
+    ret Pass(val=VerifyingKey[A](pkey, libctx=self.libctx.clone()))
+  }
+}

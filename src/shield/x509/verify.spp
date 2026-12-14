@@ -1,0 +1,152 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::sign::alg::SignAlg
+use shield::sign::key::VerifyingKey
+use shield::sys::handles::Handle
+use shield::sys::x509::CertStackKind
+use shield::sys::x509::X509StoreCtxKind
+use shield::sys::x509::X509StoreKind
+use shield::x509::cert::Certificate
+use shield::x509::err::CertChainErr
+use shield::x509::err::CertVerifyErr
+
+!public
+cls TrustStore {
+  # The trust anchors (root CA certificates) chains are verified against.
+  # @let store: The anchors.
+  # @let libctx: The context verification fetches algorithms from.
+
+  !private store: Handle[X509StoreKind]
+  !private libctx: LibCtx
+}
+
+sup TrustStore {
+  !public
+  fun new(libctx: &LibCtx) -> Res[Self, CryptoErr] {
+    # An empty store: nothing verifies until an anchor is added.
+    # @let libctx: The library context verification fetches algorithms from.
+    # @ret: The store, otherwise CryptoErr.
+
+    # Create the X509_STORE, and keep the context with it.
+    let store = Handle[X509StoreKind]::new().map_err(CryptoErr::from)?
+    ret Pass(val=Self(store, libctx=libctx.clone()))
+  }
+
+  !public
+  fun add_anchor(&mut self, root: &Certificate) -> Res[Void, CryptoErr] {
+    # Trust "root": chains ending in it verify. Only add certificates obtained
+    # out of band (shipped with the program, provisioned), never ones received
+    # alongside the chain being checked.
+    # @let root: The root CA certificate to trust.
+    # @ret: Nothing for success, otherwise CryptoErr.
+
+    # Add it to the store, which takes its own reference.
+    ret self.store.add_cert(&root.x509).map_err(CryptoErr::from)
+  }
+
+  !public
+  fun verify_server[A: SignAlg](
+    &self, leaf: &Certificate, intermediates: &Vec[Certificate], host: &StrView)
+    -> Res[VerifyingKey[A], CertVerifyErr] {
+    # Verify that "leaf" chains to an anchor through "intermediates", is valid
+    # now, is for server use, and names "host"; then return its key.
+    # @type A: The signature algorithm the leaf's key is expected to be for.
+    # @let leaf: The server's certificate.
+    # @let intermediates: Any intermediate CA certificates the server sent; they
+    #   are candidates for the chain, not trusted themselves.
+    # @let host: The host name the client connected to.
+    # @ret: The leaf's verified public key, otherwise CertChainErr (with
+    #   OpenSSL's reason), CertKeyTypeErr if it is not an A key, or CryptoErr.
+
+    # Gather the intermediates, and set up a verification of the leaf.
+    let stack = Self::stack(&intermediates)?
+    let mut ctx = self.context(&leaf, &stack)?
+
+    # Require the TLS server purpose and the host name, and run it.
+    ctx.set_purpose(crypto::x509_purpose_ssl_server).map_err(CryptoErr::from)?
+    ctx.set_host(host.view_ref()).map_err(CryptoErr::from)?
+    let reason = ctx.verify().map_err(CryptoErr::from)?
+
+    # Drop the context, then the stack it reads, and turn the result into the
+    # leaf's key.
+    drop(ctx)
+    drop(stack)
+    ret Self::finish[A](reason, &leaf)
+  }
+
+  !public
+  fun verify_client[A: SignAlg](
+    &self, leaf: &Certificate, intermediates: &Vec[Certificate])
+    -> Res[VerifyingKey[A], CertVerifyErr] {
+    # Verify that "leaf" chains to an anchor through "intermediates", is valid
+    # now, and is for client use; then return its key.
+    # @type A: The signature algorithm the leaf's key is expected to be for.
+    # @let leaf: The client's certificate.
+    # @let intermediates: Any intermediate CA certificates the client sent; they
+    #   are candidates for the chain, not trusted themselves.
+    # @ret: As verify_server.
+
+    # Gather the intermediates, and set up a verification of the leaf.
+    let stack = Self::stack(&intermediates)?
+    let mut ctx = self.context(&leaf, &stack)?
+
+    # Require the TLS client purpose, and run it.
+    ctx.set_purpose(crypto::x509_purpose_ssl_client).map_err(CryptoErr::from)?
+    let reason = ctx.verify().map_err(CryptoErr::from)?
+
+    # Drop the context, then the stack it reads, and turn the result into the
+    # leaf's key.
+    drop(ctx)
+    drop(stack)
+    ret Self::finish[A](reason, &leaf)
+  }
+
+  !package
+  fun stack(
+    intermediates: &Vec[Certificate]) -> Res[Handle[CertStackKind], CryptoErr] {
+    # The candidate intermediates, as the STACK_OF(X509) OpenSSL takes. It holds
+    # no references, so it must be dropped before the certificates (and after
+    # the context reading it).
+    # @let intermediates: The candidate intermediates.
+    # @ret: The stack, otherwise CryptoErr.
+
+    # Push each certificate onto a new stack, in order.
+    let mut stack = Handle[CertStackKind]::new().map_err(CryptoErr::from)?
+    loop cert in intermediates.iter_ref() {
+      stack.push(&cert.x509).map_err(CryptoErr::from)?
+    }
+    ret Pass(val=stack)
+  }
+
+  !package
+  fun context(
+    &self, leaf: &Certificate, stack: &Handle[CertStackKind])
+    -> Res[Handle[X509StoreCtxKind], CryptoErr] {
+    # A verification of "leaf" against this store, with strict checks and
+    # security level 3; the caller sets the purpose (and host) and runs it.
+    # @let leaf: The certificate to verify.
+    # @let stack: The candidate intermediates; must outlive the context.
+    # @ret: The context, otherwise CryptoErr.
+
+    # Create the context; the handle sets the strict flag and security level.
+    ret Handle[X509StoreCtxKind]::new(self.libctx.get_handle(), self.libctx.get_props().view_ref(), &self.store, &leaf.x509, stack)
+      .map_err(CryptoErr::from)
+  }
+
+  !package
+  fun finish[A: SignAlg](
+    reason: S32, leaf: &Certificate) -> Res[VerifyingKey[A], CertVerifyErr] {
+    # The verified leaf's key for a chain that verified (X509_V_OK), otherwise
+    # the chain's failure reason.
+    # @type A: The signature algorithm the leaf's key is expected to be for.
+    # @let reason: The verification's result: X509_V_OK or an X509_V_ERR_* code.
+    # @let leaf: The certificate that was verified.
+    # @ret: The leaf's key, otherwise CertChainErr with the reason, or
+    #   CertKeyTypeErr if it is not an A key.
+
+    # Fail with the reason unless the chain verified, then take the leaf's key.
+    case reason != crypto::x509_v_ok { ret Fail(err=CertChainErr(reason)) }
+    let key = leaf.public_key[A]()?
+    ret Pass(val=key)
+  }
+}
