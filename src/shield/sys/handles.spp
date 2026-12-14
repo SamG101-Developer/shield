@@ -830,8 +830,8 @@ sup Handle[LibCtxKind] {
 
   !package
   fun provider_available(&self, provider: &View[U8]) -> Bool {
-    # Whether the provider "provider" is loaded, or could be loaded, in the
-    # context.
+    # Whether the provider "provider" is activated in the context. If none has
+    # been activated yet, OpenSSL activates the fallback default provider first.
     # @let provider: The provider name, carrying its own "\0".
     # @ret: Whether the provider is available.
 
