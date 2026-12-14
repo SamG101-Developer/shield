@@ -1,0 +1,69 @@
+use shield::core::err::CryptoErr
+use shield::kem::alg::KemAlg
+use shield::kem::err::CiphertextLenErr
+use shield::kem::err::DecapErr
+use shield::kem::key::KemPrivateKey
+use shield::kem::key::KemPublicKey
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+use shield::sys::handles::Handle
+use shield::sys::handles::PKeyCtxKind
+
+!public
+!zero_type
+cls Kem[A: KemAlg] {
+  # Key encapsulation: the sender makes a shared secret and a ciphertext from
+  # the recipient's public key, and the recipient recovers the secret from the
+  # ciphertext with their private key.
+  # @type A: The KEM algorithm.
+}
+
+sup [A: KemAlg] Kem[A] {
+  !public
+  fun encapsulate(public_key: &KemPublicKey[A]) -> Res[(Vec[U8], SecureVec[U8]), CryptoErr] {
+    # A fresh shared secret for the holder of "public_key"'s private key, and
+    # the ciphertext that carries it to them. The secret is uniformly random; to
+    # use it as a key, derive one with Hkdf (with an "info" naming its use),
+    # which also sizes it for the algorithm.
+    # @let public_key: The recipient's public key.
+    # @ret: The ciphertext (A::ciphertext_len bytes, to send) and the shared
+    #   secret (A::secret_len bytes, in secure memory), otherwise CryptoErr.
+
+    # Create a context for the public key.
+    let mut ctx = Handle[PKeyCtxKind]::from_pkey(public_key.libctx.get_handle(), &public_key.pkey, public_key.libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+
+    # Create zeroed buffers of the ciphertext and secret lengths (the secret in
+    # secure memory), and encapsulate into them.
+    let mut ct = Vec[U8]::new_filled(A::ciphertext_len, 0_u8)
+    let mut ss = SecureVec[U8]::new_filled_in(A::secret_len, 0_u8, SecureAlloc)
+    ctx.encapsulate(&mut ct, &mut ss).map_err(CryptoErr::from)?
+    ret Pass(val=(ct, ss))
+  }
+
+  !public
+  fun decapsulate(private_key: &KemPrivateKey[A], ct: &View[U8]) -> Res[SecureVec[U8], DecapErr] {
+    # The shared secret a ciphertext carries. ML-KEM rejects implicitly: a
+    # ciphertext of the right length that was altered still decapsulates, to an
+    # unrelated secret, so a mismatch shows only when that secret is used (an
+    # AEAD open under the derived key fails). Never treat success here as proof
+    # the ciphertext is genuine.
+    # @let private_key: The recipient's private key.
+    # @let ct: The ciphertext; exactly A::ciphertext_len bytes.
+    # @ret: The shared secret, A::secret_len bytes in secure memory, otherwise
+    #   CiphertextLenErr for a wrong length, or CryptoErr.
+
+    # Check the ciphertext length before OpenSSL sees it.
+    case ct.len() != A::ciphertext_len { ret Fail(err=CiphertextLenErr) }
+
+    # Create a context for the private key.
+    let mut ctx = Handle[PKeyCtxKind]::from_pkey(private_key.libctx.get_handle(), &private_key.pkey, private_key.libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+
+    # Create a zeroed secure buffer of the secret length, and decapsulate into
+    # it.
+    let mut ss = SecureVec[U8]::new_filled_in(A::secret_len, 0_u8, SecureAlloc)
+    ctx.decapsulate(ct, &mut ss).map_err(CryptoErr::from)?
+    ret Pass(val=ss)
+  }
+}

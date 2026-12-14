@@ -1,0 +1,47 @@
+!public
+cls KemAlg { }
+
+sup KemAlg {
+  # A key encapsulation mechanism, as Kem[A] and its keys use it.
+  # @cmp name: The EVP_PKEY algorithm name, carrying its own "\0".
+  # @cmp public_len: The encoded public (encapsulation) key length, in bytes.
+  # @cmp ciphertext_len: The length of the ciphertext encapsulate produces, in
+  #   bytes.
+  # @cmp secret_len: The shared secret length, in bytes.
+  # @cmp seed_len: The private key's stored form (the seed, d || z) length, in
+  #   bytes.
+
+  !public cmp name: &StrView = ""
+  !public cmp public_len: USize = 0_uz
+  !public cmp ciphertext_len: USize = 0_uz
+  !public cmp secret_len: USize = 0_uz
+  !public cmp seed_len: USize = 0_uz
+}
+
+!public
+!zero_type
+cls MlKem768 {
+  # ML-KEM-768 (FIPS 203), NIST security category 3.
+}
+
+sup MlKem768 ext KemAlg {
+  !public cmp name: &StrView = "ML-KEM-768\0"
+  !public cmp public_len: USize = 1184_uz
+  !public cmp ciphertext_len: USize = 1088_uz
+  !public cmp secret_len: USize = 32_uz
+  !public cmp seed_len: USize = 64_uz
+}
+
+!public
+!zero_type
+cls MlKem1024 {
+  # ML-KEM-1024 (FIPS 203), NIST security category 5; the CNSA 2.0 choice.
+}
+
+sup MlKem1024 ext KemAlg {
+  !public cmp name: &StrView = "ML-KEM-1024\0"
+  !public cmp public_len: USize = 1568_uz
+  !public cmp ciphertext_len: USize = 1568_uz
+  !public cmp secret_len: USize = 32_uz
+  !public cmp seed_len: USize = 64_uz
+}
