@@ -1,0 +1,13 @@
+use shield::core::err::CryptoErr
+
+!public
+!zero_type
+cls TagMismatchErr {
+  # The error for a tag that does not verify: it is the wrong length, or it
+  # does not match the tag computed over the data. A wrong key and tampered
+  # data are deliberately not told apart.
+}
+
+# The error from verifying: the tag did not match, or OpenSSL failed.
+!public
+type VerifyErr = TagMismatchErr or CryptoErr

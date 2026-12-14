@@ -1,0 +1,51 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::core::err::KeyLenErr
+use shield::mac::alg::MacAlg
+use shield::mem::alloc::SecureAlloc
+use shield::mem::types::SecureVec
+
+!public
+cls MacKey[A: MacAlg] {
+  # A key for the MAC algorithm "A", held in secure memory, and always between
+  # A::min_key_len and A::max_key_len (when that is not 0) bytes long.
+  # @type A: The MAC algorithm the key is for.
+  # @let bytes: The key bytes.
+
+  !package bytes: SecureVec[U8]
+}
+
+sup [A: MacAlg] MacKey[A] {
+  !public
+  fun generate(libctx: &LibCtx) -> Res[Self, CryptoErr] {
+    # A new random key, from the context's private DRBG: A::min_key_len bytes,
+    # but never fewer than 32, and never more than A::max_key_len when that is
+    # not 0.
+    # @let libctx: The library context to draw the key from.
+    # @ret: The key, otherwise CryptoErr.
+
+    # Work out the length: at least 32 bytes, capped by the algorithm's maximum
+    # if it has one.
+    let mut len = A::min_key_len.max(32_uz)
+    case A::max_key_len != 0_uz { len = len.min(A::max_key_len) }
+
+    # Create a zeroed secure buffer of the length, fill it, and wrap it.
+    let mut bytes = SecureVec[U8]::new_filled_in(len, 0_u8, SecureAlloc)
+    ret libctx.fill_secret(&mut bytes)
+      .map(|v: Void caps bytes| Self(bytes))
+  }
+
+  !public
+  fun from_secure(bytes: SecureVec[U8]) -> Res[Self, KeyLenErr] {
+    # A key from existing bytes, already in secure memory, which it takes.
+    # @let bytes: The key bytes; at least A::min_key_len, and at most
+    #   A::max_key_len when that is not 0.
+    # @ret: The key, otherwise KeyLenErr if its length is out of range.
+
+    # Check the length against the algorithm's minimum, and its maximum if it
+    # has one, and wrap the bytes.
+    case bytes.len() < A::min_key_len { ret Fail(err=KeyLenErr) }
+    case A::max_key_len != 0_uz and bytes.len() > A::max_key_len { ret Fail(err=KeyLenErr) }
+    ret Pass(val=Self(bytes))
+  }
+}

@@ -1,0 +1,157 @@
+use shield::digest::alg::DigestAlg
+use shield::digest::alg::Sha256
+use shield::digest::alg::Sha384
+use shield::digest::alg::Sha512
+use shield::digest::alg::Sha512_256
+use shield::digest::alg::Sha3_256
+use shield::digest::alg::Sha3_384
+use shield::digest::alg::Sha3_512
+use shield::sys::err::OsslErr
+use shield::sys::params::ParamBuilder
+
+!public
+cls MacAlg { }
+
+sup MacAlg {
+  # A MAC algorithm, as Mac[A] uses it: every one goes through EVP_MAC (fetch
+  # by name, init with key and params, update, final), so only these differ.
+  # @cmp name: The EVP_MAC fetch name, carrying its own "\0".
+  # @cmp tag_len: The tag length in bytes; tags are never truncated.
+  # @cmp min_key_len: The shortest key accepted, at the algorithm's security.
+  # @cmp max_key_len: The longest key accepted, or 0 for no limit.
+
+  !public cmp name: &StrView = ""
+  !public cmp tag_len: USize = 0_uz
+  !public cmp min_key_len: USize = 0_uz
+  !public cmp max_key_len: USize = 0_uz
+
+  !package
+  !abstract_method
+  fun params(bld: &mut ParamBuilder) -> Res[Void, OsslErr] {
+    # Push the EVP_MAC_init params this algorithm needs.
+    # @let bld: The builder Mac[A] turns into the params array.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+  }
+}
+
+!public
+cls HmacAlg {
+  # The digests HMAC may be used with.
+}
+
+sup Sha256 ext HmacAlg { }
+sup Sha384 ext HmacAlg { }
+sup Sha512 ext HmacAlg { }
+sup Sha512_256 ext HmacAlg { }
+sup Sha3_256 ext HmacAlg { }
+sup Sha3_384 ext HmacAlg { }
+sup Sha3_512 ext HmacAlg { }
+
+!public
+!zero_type
+cls Hmac[D: HmacAlg and DigestAlg] {
+  # HMAC (RFC 2104) over the digest "D", with a full-length tag and a key of at
+  # least the digest length.
+  # @type D: The digest HMAC uses.
+}
+
+sup [D: HmacAlg and DigestAlg] Hmac[D] ext MacAlg {
+  !public cmp name: &StrView = "HMAC\0"
+  !public cmp tag_len: USize = D::digest_len
+  !public cmp min_key_len: USize = D::digest_len
+  !public cmp max_key_len: USize = 0_uz
+
+  fun params(bld: &mut ParamBuilder) -> Res[Void, OsslErr] {
+    # Push "digest": the digest's fetch name.
+    # @let bld: The builder to push into.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    # Strip the "\0" from the digest's fetch name, as the builder adds one.
+    let name = D::name.view_ref()
+    let bare = name[0_uz to name.len() - 1_uz]
+    ret bld.push_utf8("digest\0", &bare)
+  }
+}
+
+!public
+cls KmacAlg {
+  # The MACs that take a customisation string (Mac::new_custom): KMAC128 and
+  # KMAC256. It domain-separates uses of one key, so a tag made for one purpose
+  # cannot be passed off as one for another.
+}
+
+!package
+fun kmac_max_custom_len() -> USize {
+  # The longest customisation string OpenSSL's KMAC accepts (KMAC_MAX_CUSTOM).
+  # @ret: The maximum length, in bytes.
+
+  ret 512_uz
+}
+
+!public
+!zero_type
+cls Kmac128 {
+  # KMAC128 (SP 800-185), with a 32-byte tag and a key of 16 to 512 bytes.
+}
+
+sup Kmac128 ext MacAlg {
+  !public cmp name: &StrView = "KMAC-128\0"
+  !public cmp tag_len: USize = 32_uz
+  !public cmp min_key_len: USize = 16_uz
+  !public cmp max_key_len: USize = 512_uz # OpenSSL's KMAC_MAX_KEY
+
+  fun params(bld: &mut ParamBuilder) -> Res[Void, OsslErr] {
+    # Push "size": the tag length.
+    # @let bld: The builder to push into.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    ret bld.push_size("size\0", 32_uz)
+  }
+}
+
+sup Kmac128 ext KmacAlg { }
+
+!public
+!zero_type
+cls Kmac256 {
+  # KMAC256 (SP 800-185), with a 64-byte tag and a key of 32 to 512 bytes.
+}
+
+sup Kmac256 ext MacAlg {
+  !public cmp name: &StrView = "KMAC-256\0"
+  !public cmp tag_len: USize = 64_uz
+  !public cmp min_key_len: USize = 32_uz
+  !public cmp max_key_len: USize = 512_uz # OpenSSL's KMAC_MAX_KEY
+
+  fun params(bld: &mut ParamBuilder) -> Res[Void, OsslErr] {
+    # Push "size": the tag length.
+    # @let bld: The builder to push into.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    ret bld.push_size("size\0", 64_uz)
+  }
+}
+
+sup Kmac256 ext KmacAlg { }
+
+!public
+!zero_type
+cls Blake2bMac {
+  # BLAKE2b in keyed mode (RFC 7693), with a 64-byte tag and a key of 32 to 64
+  # bytes.
+}
+
+sup Blake2bMac ext MacAlg {
+  !public cmp name: &StrView = "BLAKE2BMAC\0"
+  !public cmp tag_len: USize = 64_uz
+  !public cmp min_key_len: USize = 32_uz
+  !public cmp max_key_len: USize = 64_uz
+
+  fun params(bld: &mut ParamBuilder) -> Res[Void, OsslErr] {
+    # Push "size": the tag length.
+    # @let bld: The builder to push into.
+    # @ret: Nothing for success, otherwise the wrapped ssl error.
+
+    ret bld.push_size("size\0", 64_uz)
+  }
+}

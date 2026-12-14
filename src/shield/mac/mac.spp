@@ -1,0 +1,199 @@
+use shield::mac::alg::kmac_max_custom_len
+use shield::mem::ct::constant_eq
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::mac::alg::KmacAlg
+use shield::mac::alg::MacAlg
+use shield::mac::err::TagMismatchErr
+use shield::mac::err::VerifyErr
+use shield::mac::key::MacKey
+use shield::sys::handles::Handle
+use shield::sys::handles::MacCtxKind
+use shield::sys::handles::MacKind
+use shield::sys::params::ParamBuilder
+
+!public
+cls Mac[A: MacAlg] {
+  # One MAC computation under one key: new, any number of updates, then finish
+  # for the tag or verify against an expected one. Both consume the Mac, so a
+  # finished computation cannot be updated or finished again.
+  # @type A: The MAC algorithm.
+  # @let ctx: The initialised EVP_MAC_CTX.
+  # @let libctx: The context the MAC was fetched from, kept alive with it.
+
+  !private ctx: Handle[MacCtxKind]
+  !private libctx: LibCtx
+}
+
+sup [A: MacAlg] Mac[A] {
+  !public
+  fun new(libctx: &LibCtx, key: &MacKey[A]) -> Res[Self, CryptoErr] {
+    # Fetch A, and initialise a context with the key and A's params.
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let key: The key; copied into the context.
+    # @ret: The MAC, ready for update, otherwise CryptoErr.
+
+    # Push A's params, and start the MAC with them.
+    let mut bld = ParamBuilder::new().map_err(CryptoErr::from)?
+    A::params(&mut bld).map_err(CryptoErr::from)?
+    ret Self::start(libctx, key, bld)
+  }
+
+  !private
+  fun start(
+    libctx: &LibCtx, key: &MacKey[A], bld: ParamBuilder)
+    -> Res[Self, CryptoErr] {
+    # Fetch A, and initialise a context with the key and the params in "bld".
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let key: The key; copied into the context.
+    # @let bld: A's params, and any the constructor added.
+    # @ret: The MAC, ready for update, otherwise CryptoErr.
+
+    # Fetch the MAC, and build the params.
+    let mac = Handle[MacKind]::fetch(libctx.get_handle(), A::name.view_ref(), libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+    let params = bld.build().map_err(CryptoErr::from)?
+
+    # Create a context for the MAC, and initialise it with the key and params.
+    let mut ctx = Handle[MacCtxKind]::new(&mac).map_err(CryptoErr::from)?
+    ctx.init(&key.bytes, &params).map_err(CryptoErr::from)?
+
+    # A::tag_len sizes every output buffer, so it must be what OpenSSL will
+    # write; a mismatch is a bug in A's constants or params.
+    std::abort::abort_if(ctx.get_mac_size() != A::tag_len)
+    ret Pass(val=Self(ctx, libctx=libctx.clone()))
+  }
+
+  !public
+  fun update(&mut self, data: &View[U8]) -> Res[Void, CryptoErr] {
+    # Authenticate more data; may be called any number of times.
+    # @let data: The next part of the message; may be empty.
+    # @ret: Nothing for success, otherwise CryptoErr.
+
+    # Feed the data into the context.
+    ret self.ctx.update(data).map_err(CryptoErr::from)
+  }
+
+  !public
+  fun finish(mut self) -> Res[Vec[U8], CryptoErr] {
+    # The tag over everything passed to update.
+    # @ret: The A::tag_len byte tag, otherwise CryptoErr.
+
+    # Create a zeroed buffer of the tag length, and write the tag into it.
+    let mut tag = Vec[U8]::new_filled(A::tag_len, 0_u8)
+    self.ctx.finish(&mut tag).map_err(CryptoErr::from)?
+    ret Pass(val=tag)
+  }
+
+  !public
+  fun verify(mut self, tag: &View[U8]) -> Res[Void, VerifyErr] {
+    # Check an expected tag against everything passed to update, in constant
+    # time. Tags are never truncated, so one of any other length is rejected.
+    # @let tag: The tag received with the message.
+    # @ret: Nothing if it matches, otherwise TagMismatchErr, or CryptoErr if
+    #   computing the tag fails.
+
+    # Reject a tag of the wrong length before computing anything.
+    case tag.len() != A::tag_len { ret Fail(err=TagMismatchErr) }
+
+    # Compute the tag, and compare it with the expected one in constant time.
+    let expected = self.finish()?
+    case constant_eq(&expected, &tag).not { ret Fail(err=TagMismatchErr) }
+    ret Pass[Void]()
+  }
+
+  !public
+  fun compute(
+    libctx: &LibCtx, key: &MacKey[A], data: &View[U8])
+    -> Res[Vec[U8], CryptoErr] {
+    # One-shot: the tag of "data" under "key".
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let key: The key.
+    # @let data: The whole message.
+    # @ret: The A::tag_len byte tag, otherwise CryptoErr.
+
+    # Start the MAC, feed the data in, and finish it.
+    let mut mac = Self::new(libctx, key)?
+    mac.update(data)?
+    ret mac.finish()
+  }
+
+  !public
+  fun check(
+    libctx: &LibCtx, key: &MacKey[A], data: &View[U8], tag: &View[U8])
+    -> Res[Void, VerifyErr] {
+    # One-shot: verify "tag" over "data" under "key", in constant time.
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let key: The key.
+    # @let data: The whole message.
+    # @let tag: The tag received with the message.
+    # @ret: Nothing if it matches, otherwise TagMismatchErr or CryptoErr.
+
+    # Start the MAC, feed the data in, and verify the tag.
+    let mut mac = Self::new(libctx, key)?
+    mac.update(data)?
+    ret mac.verify(tag)
+  }
+}
+
+sup [A: MacAlg and KmacAlg] Mac[A] {
+  !public
+  fun new_custom(
+    libctx: &LibCtx, key: &MacKey[A], custom: &View[U8])
+    -> Res[Self, CryptoErr] {
+    # As new, with a customisation string (SP 800-185 "S"), which separates the
+    # uses of one key: a tag under one string never verifies under another. An
+    # empty string is the same as new.
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let key: The key; copied into the context.
+    # @let custom: The customisation string, at most 512 bytes.
+    # @ret: The MAC, ready for update, otherwise CryptoErr, including for a
+    #   string over 512 bytes.
+
+    # Check the customisation string length before OpenSSL sees it.
+    case custom.len() > kmac_max_custom_len() { ret Fail(err=CryptoErr) }
+
+    # Push A's params and the customisation string, and start the MAC with
+    # them.
+    let mut bld = ParamBuilder::new().map_err(CryptoErr::from)?
+    A::params(&mut bld).map_err(CryptoErr::from)?
+    bld.push_octets("custom\0", custom).map_err(CryptoErr::from)?
+    ret Self::start(libctx, key, bld)
+  }
+
+  !public
+  fun compute_custom(
+    libctx: &LibCtx, key: &MacKey[A], custom: &View[U8], data: &View[U8])
+    -> Res[Vec[U8], CryptoErr] {
+    # One-shot: the tag of "data" under "key" and the customisation string.
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let key: The key.
+    # @let custom: The customisation string, at most 512 bytes.
+    # @let data: The whole message.
+    # @ret: The A::tag_len byte tag, otherwise CryptoErr.
+
+    # Start the MAC, feed the data in, and finish it.
+    let mut mac = Self::new_custom(libctx, key, custom)?
+    mac.update(data)?
+    ret mac.finish()
+  }
+
+  !public
+  fun check_custom(
+    libctx: &LibCtx, key: &MacKey[A], custom: &View[U8], data: &View[U8],
+    tag: &View[U8]) -> Res[Void, VerifyErr] {
+    # One-shot: verify "tag" over "data" under "key" and the customisation
+    # string, in constant time.
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let key: The key.
+    # @let custom: The customisation string, at most 512 bytes.
+    # @let data: The whole message.
+    # @let tag: The tag received with the message.
+    # @ret: Nothing if it matches, otherwise TagMismatchErr or CryptoErr.
+
+    # Start the MAC, feed the data in, and verify the tag.
+    let mut mac = Self::new_custom(libctx, key, custom)?
+    mac.update(data)?
+    ret mac.verify(tag)
+  }
+}
