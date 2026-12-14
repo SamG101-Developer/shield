@@ -1,0 +1,124 @@
+!public
+cls DigestAlg { }
+
+sup DigestAlg {
+  # A hash function, as Digest[A] uses it: every one goes through EVP_MD (fetch
+  # by name, init, update, final), so only these differ.
+  # @cmp name: The EVP_MD fetch name, carrying its own "\0".
+  # @cmp digest_len: The output length, in bytes.
+  # @cmp block_len: The input block length, in bytes (the rate, for SHA-3); HMAC
+  #   pads its key to this.
+
+  !public cmp name: &StrView = ""
+  !public cmp digest_len: USize = 0_uz
+  !public cmp block_len: USize = 0_uz
+}
+
+!public !zero_type
+cls Sha256 {
+  # SHA-256 (FIPS 180-4). Allows length extension: use HMAC, not a bare hash of
+  # a secret and a message, to authenticate.
+}
+
+sup Sha256 ext DigestAlg {
+  !public cmp name: &StrView = "SHA2-256\0"
+  !public cmp digest_len: USize = 32_uz
+  !public cmp block_len: USize = 64_uz
+}
+
+!public !zero_type
+cls Sha384 {
+  # SHA-384 (FIPS 180-4): SHA-512 with its own initial values, truncated to 384
+  # bits.
+}
+
+sup Sha384 ext DigestAlg {
+  !public cmp name: &StrView = "SHA2-384\0"
+  !public cmp digest_len: USize = 48_uz
+  !public cmp block_len: USize = 128_uz
+}
+
+!public !zero_type
+cls Sha512 {
+  # SHA-512 (FIPS 180-4). Allows length extension, as SHA-256 does.
+}
+
+sup Sha512 ext DigestAlg {
+  !public cmp name: &StrView = "SHA2-512\0"
+  !public cmp digest_len: USize = 64_uz
+  !public cmp block_len: USize = 128_uz
+}
+
+!public !zero_type
+cls Sha512_256 {
+  # SHA-512 with its own initial values, truncated to 256 bits (FIPS 180-4
+  # 5.3.6.2). Unlike SHA-256 and SHA-512 it does not allow length extension.
+}
+
+sup Sha512_256 ext DigestAlg {
+  !public cmp name: &StrView = "SHA2-512/256\0"
+  !public cmp digest_len: USize = 32_uz
+  !public cmp block_len: USize = 128_uz
+}
+
+!public !zero_type
+cls Sha3_256 {
+  # SHA3-256 (FIPS 202), a sponge: its block length is the rate, and it does not
+  # allow length extension.
+}
+
+sup Sha3_256 ext DigestAlg {
+  !public cmp name: &StrView = "SHA3-256\0"
+  !public cmp digest_len: USize = 32_uz
+  !public cmp block_len: USize = 136_uz
+}
+
+!public !zero_type
+cls Sha3_384 {
+  # SHA3-384 (FIPS 202); as Sha3_256, with a smaller rate.
+}
+
+sup Sha3_384 ext DigestAlg {
+  !public cmp name: &StrView = "SHA3-384\0"
+  !public cmp digest_len: USize = 48_uz
+  !public cmp block_len: USize = 104_uz
+}
+
+!public !zero_type
+cls Sha3_512 {
+  # SHA3-512 (FIPS 202); as Sha3_256, with a smaller rate.
+}
+
+sup Sha3_512 ext DigestAlg {
+  !public cmp name: &StrView = "SHA3-512\0"
+  !public cmp digest_len: USize = 64_uz
+  !public cmp block_len: USize = 72_uz
+}
+
+# !public !zero_type
+# cls Shake128 { }
+# sup Shake128 ext DigestAlg {
+#   !public cmp name: &StrView = "SHAKE128\0"
+#   !public cmp digest_len: USize = 168_uz
+#   !public cmp block_len: USize = 32_uz
+# }
+#
+# !public !zero_type
+# cls Shake256 { }
+# sup Shake256 ext DigestAlg {
+#   !public cmp name: &StrView = "SHAKE256\0"
+#   !public cmp digest_len: USize = 136_uz
+#   !public cmp block_len: USize = 64_uz
+# }
+
+!public !zero_type
+cls Blake2b512 {
+  # BLAKE2b (RFC 7693) with a 512-bit output and no key. Not in the FIPS
+  # provider.
+}
+
+sup Blake2b512 ext DigestAlg {
+  !public cmp name: &StrView = "BLAKE2B-512\0"
+  !public cmp digest_len: USize = 64_uz
+  !public cmp block_len: USize = 128_uz
+}

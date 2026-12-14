@@ -1,0 +1,69 @@
+use shield::core::context::LibCtx
+use shield::core::err::CryptoErr
+use shield::digest::alg::DigestAlg
+use shield::sys::handles::Handle
+use shield::sys::handles::MdCtxKind
+use shield::sys::handles::MdKind
+
+!public
+cls Digest[A: DigestAlg] {
+  # One hash computation: new, any number of updates, then finish for the
+  # digest. Finish consumes the Digest, so a finished computation cannot be
+  # updated or finished again.
+  # @type A: The hash function.
+  # @let ctx: The initialised EVP_MD_CTX.
+  # @let libctx: The context the hash was fetched from, kept alive with it.
+
+  !private ctx: Handle[MdCtxKind]
+  !private libctx: LibCtx
+}
+
+sup [A: DigestAlg] Digest[A] {
+  !public
+  fun new(libctx: &LibCtx) -> Res[Self, CryptoErr]{
+    # Fetch A, and initialise a context for it.
+    # @let libctx: The context to fetch A from, under its property query.
+    # @ret: The digest, ready for update, otherwise CryptoErr.
+
+    # Fetch the hash, create a context, and initialise it with the hash.
+    let md = Handle[MdKind]::fetch(libctx.get_handle(), A::name.view_ref(), libctx.get_props().view_ref())
+      .map_err(CryptoErr::from)?
+    let mut md_ctx = Handle[MdCtxKind]::new().map_err(CryptoErr::from)?
+    md_ctx.init(&md).map_err(CryptoErr::from)?
+    ret Pass(val=Self(libctx=libctx.clone(), ctx=md_ctx))
+  }
+
+  !public
+  fun update(&mut self, data: &View[U8]) -> Res[Void, CryptoErr]{
+    # Hash more data; may be called any number of times.
+    # @let data: The next part of the message; may be empty.
+    # @ret: Nothing for success, otherwise CryptoErr.
+
+    # Feed the data into the context.
+    ret self.ctx.update(data).map_err(CryptoErr::from)
+  }
+
+  !public
+  fun finish(mut self) -> Res[Vec[U8], CryptoErr]{
+    # The digest of everything passed to update.
+    # @ret: The A::digest_len byte digest, otherwise CryptoErr.
+
+    # Create a zeroed buffer of the digest length, and write the digest into it.
+    let mut out = Vec[U8]::new_filled(A::digest_len, 0_u8)
+    self.ctx.finish(&mut out).map_err(CryptoErr::from)?
+    ret Pass(val=out)
+  }
+
+  !public
+  fun hash(libctx: &LibCtx, data: &View[U8]) -> Res[Vec[U8], CryptoErr]{
+    # One-shot: the digest of "data".
+    # @let libctx: The context to fetch A from, under its property query.
+    # @let data: The whole message.
+    # @ret: The A::digest_len byte digest, otherwise CryptoErr.
+
+    # Start the hash, feed the data in, and finish it.
+    let mut md = Self::new(libctx)?
+    md.update(data)?
+    ret md.finish()
+  }
+}
