@@ -2,10 +2,8 @@ use shield::core::context::LibCtx
 use shield::core::err::CryptoErr
 use shield::sign::alg::SignAlg
 use shield::sign::alg::max_context_len
-use shield::sign::err::ContextLenErr
 use shield::sign::err::InvalidSignatureErr
 use shield::sign::err::SignatureErr
-use shield::sign::err::SignErr
 use shield::sign::key::SigningKey
 use shield::sign::key::VerifyingKey
 use shield::sys::handles::Handle
@@ -27,18 +25,17 @@ sup [A: SignAlg] Signer[A] {
   !public
   fun sign(
     key: &SigningKey[A], msg: &View[U8], context: &View[U8])
-    -> Res[Vec[U8], SignErr] {
+    -> Res[Vec[U8], CryptoErr] {
     # Sign "msg", bound to "context".
     # @let key: The signing key.
     # @let msg: The message.
     # @let context: A context string (FIPS 204 "ctx") naming the signature's
     #   purpose, so one signed for one use does not verify for another; at most
-    #   255 bytes, may be empty.
-    # @ret: The signature, A::signature_len bytes, otherwise ContextLenErr or
-    #   CryptoErr.
+    #   255 bytes (aborts otherwise), may be empty.
+    # @ret: The signature, A::signature_len bytes, otherwise CryptoErr.
 
-    # Check the context string length before OpenSSL sees it.
-    case context.len() > max_context_len() { ret Fail(err=ContextLenErr) }
+    # Abort on a context string over the limit before OpenSSL sees it.
+    std::abort::abort_if(context.len() > max_context_len())
 
     # Fetch the algorithm, build the params, and create a context for the key.
     let alg = Self::fetch(&key.libctx)?
@@ -60,13 +57,15 @@ sup [A: SignAlg] Signer[A] {
     # key matching "key".
     # @let key: The verifying key.
     # @let msg: The message.
-    # @let context: The context string the signer used; at most 255 bytes.
+    # @let context: The context string the signer used; at most 255 bytes
+    #   (aborts otherwise).
     # @let sig: The signature.
     # @ret: Nothing if it verifies, otherwise InvalidSignatureErr (also for a
-    #   signature of the wrong length), ContextLenErr, or CryptoErr.
+    #   signature of the wrong length), or CryptoErr.
 
-    # Check the context string and signature lengths before OpenSSL sees them.
-    case context.len() > max_context_len() { ret Fail(err=ContextLenErr) }
+    # Abort on a context string over the limit, and check the signature length,
+    # before OpenSSL sees them.
+    std::abort::abort_if(context.len() > max_context_len())
     case sig.len() != A::signature_len { ret Fail(err=InvalidSignatureErr) }
 
     # Fetch the algorithm, build the params, and create a context for the key.
