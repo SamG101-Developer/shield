@@ -2,6 +2,7 @@ use shield::core::context::LibCtx
 use shield::core::encoding::hex
 use shield::mem::alloc::SecureAlloc
 use shield::mem::ct::constant_eq
+use shield::mem::types::SecureVec
 use shield::sign::alg::MlDsa65
 use shield::sign::alg::MlDsa87
 use shield::sign::alg::SignAlg
@@ -96,6 +97,51 @@ fun test_ml_dsa_rejects_what_it_should() -> Void {
   drop(signing)
   drop(verifying)
   drop(other)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_ml_dsa_verifying_key_holds_nothing_secret() -> Void {
+  # The verifying key a signing key gives is public-only: it has no seed, and
+  # it still verifies once the signing key is gone.
+  SecureAlloc::init(2_uz ** 20_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let signing = SigningKey[MlDsa65]::generate(&libctx).expect("generate")
+  let verifying = signing.verifying_key()
+  let mut seed = SecureVec[U8]::new_filled_in(MlDsa65::seed_len, 0_u8, SecureAlloc)
+  std::debug::assert(verifying.pkey.get_secret_param("seed\0".view_ref(), &mut seed).is_fail())
+
+  let msg = hex("6d657373616765")
+  let ctx = hex("6170702d61")
+  let sig = Signer[MlDsa65]::sign(&signing, &msg, &ctx).expect("sign")
+  drop(signing)
+  std::debug::assert(Signer[MlDsa65]::verify(&verifying, &msg, &ctx, &sig).is_pass())
+
+  drop(seed)
+  drop(verifying)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_ml_dsa_verifying_key_clone() -> Void {
+  # A clone is the same key, and outlives the original.
+  SecureAlloc::init(2_uz ** 20_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let signing = SigningKey[MlDsa87]::generate(&libctx).expect("generate")
+  let verifying = signing.verifying_key()
+  let copy = verifying.clone()
+  std::debug::assert(constant_eq(&copy.to_bytes(), &verifying.to_bytes()))
+
+  let msg = hex("6d657373616765")
+  let ctx = hex("6170702d61")
+  let sig = Signer[MlDsa87]::sign(&signing, &msg, &ctx).expect("sign")
+  drop(verifying)
+  std::debug::assert(Signer[MlDsa87]::verify(&copy, &msg, &ctx, &sig).is_pass())
+
+  drop(signing)
+  drop(copy)
   drop(libctx)
   std::debug::assert(SecureAlloc::done())
 }

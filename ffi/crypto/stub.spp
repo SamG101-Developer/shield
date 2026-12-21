@@ -183,9 +183,6 @@ fun evp_pkey_is_a(pkey: CVoidPtr, name: CRefBytePtr) -> CInt { }
 !ffi(symbol="EVP_PKEY_up_ref")
 fun evp_pkey_up_ref(pkey: CVoidPtr) -> CInt { }
 
-!ffi(symbol="EVP_PKEY_dup")
-fun evp_pkey_dup(pkey: CVoidPtr) -> CVoidPtr { }
-
 !ffi(symbol="EVP_PKEY_free")
 fun evp_pkey_free(pkey: CVoidPtr) -> CVoid { }
 

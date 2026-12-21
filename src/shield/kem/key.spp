@@ -1,3 +1,5 @@
+use std::clone::Clone
+
 use shield::core::context::LibCtx
 use shield::core::err::CryptoErr
 use shield::core::err::KeyLenErr
@@ -52,6 +54,17 @@ sup [A: KemAlg] KemPublicKey[A] {
       .get_raw_public(&mut out)
       .expect("a loaded key always has its public part")
     ret out
+  }
+}
+
+sup [A: KemAlg] KemPublicKey[A] ext Clone {
+  fun clone(&self) -> Self {
+    # Another reference to the same key and context. A public key holds only
+    # public material and is never changed once loaded, so the clone shares it
+    # rather than copying it.
+    # @ret: The clone.
+
+    ret Self(pkey=self.pkey.clone(), libctx=self.libctx.clone())
   }
 }
 
@@ -119,13 +132,26 @@ sup [A: KemAlg] KemPrivateKey[A] {
 
   !public
   fun public_key(&self) -> KemPublicKey[A] {
-    # The matching public key, to give to peers. It shares the key pair rather
-    # than copying it, so the private key stays in memory while either is
-    # alive; use "to_bytes" and "from_bytes" for a public key that holds nothing
-    # secret.
+    # The matching public key, to give to peers. It is a new key loaded from the
+    # public encoding alone, so it holds nothing secret and does not keep the
+    # private key in memory. Aborts if OpenSSL cannot load it, which it always
+    # can for its own key pair's public part.
     # @ret: The public key.
 
-    # Take another reference to the key pair and the context.
-    ret KemPublicKey[A](pkey=self.pkey.clone(), libctx=self.libctx.clone())
+    # Encode the public part, and load it back as a public-only key.
+    ret KemPublicKey[A]::from_bytes(&self.libctx, &self.public_key_bytes())
+      .expect("a key pair's own public part always loads")
+  }
+
+  !private
+  fun public_key_bytes(&self) -> Vec[U8] {
+    # The encoded public part of the key pair.
+    # @ret: The encoded key, A::public_len bytes.
+
+    let mut out = Vec[U8]::new_filled(A::public_len, 0_u8)
+    self.pkey
+      .get_raw_public(&mut out)
+      .expect("a key pair always has its public part")
+    ret out
   }
 }

@@ -12,6 +12,7 @@ use shield::kem::key::KemPrivateKey
 use shield::kem::key::KemPublicKey
 use shield::mem::alloc::SecureAlloc
 use shield::mem::ct::constant_eq
+use shield::mem::types::SecureVec
 use shield::tst::kem::kat::encapsulate_with_m
 
 !private
@@ -149,6 +150,54 @@ fun test_fixed_m_repeats_and_decapsulates() -> Void {
   drop(ss1)
   drop(ss2)
   drop(got)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_ml_kem_public_key_holds_nothing_secret() -> Void {
+  # The public key a private key gives is public-only: it has no seed, and it
+  # still encapsulates once the private key is gone.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let private_key = KemPrivateKey[MlKem768]::generate(&libctx).expect("generate")
+  let public_key = private_key.public_key()
+  let mut seed = SecureVec[U8]::new_filled_in(MlKem768::seed_len, 0_u8, SecureAlloc)
+  std::debug::assert(public_key.pkey.get_secret_param("seed\0".view_ref(), &mut seed).is_fail())
+
+  let (ct, sent) = Kem[MlKem768]::encapsulate(&public_key).expect("encapsulate")
+  let got = Kem[MlKem768]::decapsulate(&private_key, &ct).expect("decapsulate")
+  std::debug::assert(constant_eq(&sent, &got))
+  drop(private_key)
+  std::debug::assert(Kem[MlKem768]::encapsulate(&public_key).is_pass())
+
+  drop(seed)
+  drop(sent)
+  drop(got)
+  drop(public_key)
+  drop(libctx)
+  std::debug::assert(SecureAlloc::done())
+}
+
+!test
+fun test_ml_kem_public_key_clone() -> Void {
+  # A clone is the same key, and outlives the original.
+  SecureAlloc::init(2_uz ** 16_u32, 2_uz ** 5_u32).expect("secure heap")
+  let libctx = LibCtx::new_default().expect("libctx")
+  let private_key = KemPrivateKey[MlKem1024]::generate(&libctx).expect("generate")
+  let public_key = private_key.public_key()
+  let copy = public_key.clone()
+  std::debug::assert(constant_eq(&copy.to_bytes(), &public_key.to_bytes()))
+
+  drop(public_key)
+  let (ct, sent) = Kem[MlKem1024]::encapsulate(&copy).expect("encapsulate")
+  let got = Kem[MlKem1024]::decapsulate(&private_key, &ct).expect("decapsulate")
+  std::debug::assert(constant_eq(&sent, &got))
+
+  drop(sent)
+  drop(got)
+  drop(private_key)
+  drop(copy)
   drop(libctx)
   std::debug::assert(SecureAlloc::done())
 }

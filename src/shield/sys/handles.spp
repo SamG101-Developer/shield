@@ -586,16 +586,6 @@ sup PKeyKind ext RefCounted {
   }
 }
 
-sup PKeyKind ext Duplicable {
-  fun duplicate(raw: CVoidPtr) -> CVoidPtr {
-    # Copy with EVP_PKEY_dup.
-    # @let raw: The key to copy.
-    # @ret: The copy, or null on failure.
-
-    ret crypto::evp_pkey_dup(raw)
-  }
-}
-
 sup Handle[PKeyKind] {
   !package
   fun generate(libctx: &Handle[LibCtxKind], name: &View[U8], props: &View[U8]) -> Res[Self, OsslErr] {
